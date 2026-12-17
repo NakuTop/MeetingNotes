@@ -24,6 +24,16 @@ struct VoiceprintTestExtractor: VoiceprintExtracting {
     }
 }
 
+private struct GroupingTestExtractor: VoiceprintExtracting {
+    var speech: Double? = nil
+    func extractVoiceprint(samples: [Float]) throws -> VoiceprintEmbedding {
+        throw VoiceprintError.incompatibleModel
+    }
+    func extractForGrouping(samples: [Float]) async throws -> VoiceprintEmbedding? {
+        .init(values: Array(repeating: 1, count: 256), speechSeconds: speech ?? Double(samples.count) / 16_000)
+    }
+}
+
 actor VoiceprintBlockedExtractor: VoiceprintExtracting {
     private var entered = false
     private var waiter: CheckedContinuation<Void, Never>?
@@ -39,6 +49,9 @@ actor VoiceprintBlockedExtractor: VoiceprintExtracting {
     func waitUntilEntered() async {
         if entered { return }
         await withCheckedContinuation { waiter = $0 }
+    }
+    func extractForGrouping(samples: [Float]) async throws -> VoiceprintEmbedding? {
+        await extractVoiceprint(samples: samples)
     }
     func release() {
         result?.resume(returning: .init(values: [Float](repeating: 1, count: 256), speechSeconds: 5))
@@ -59,6 +72,71 @@ actor VoiceprintTestReader: MeetingTrackAudioReading {
 @MainActor
 final class LocalVoiceprintLibraryTests: XCTestCase {
     private var pcm: [Float] { [Float](repeating: 0.1, count: 80_000) }
+
+    private func groupingStore(meeting: UUID) async throws -> VoiceprintTestStore {
+        let store = VoiceprintTestStore()
+        let library = LocalVoiceprintLibrary(store: store, extractor: VoiceprintTestExtractor(), enabled: true)
+        try await library.enroll(name: "甲", samples: pcm, consent: true,
+                                 source: .init(meetingID: meeting, track: .system, start: 0, end: 5))
+        return store
+    }
+
+    func testShortTurnsAreUnpaddedReadOnlyEvidenceAndExcludeTheSourceMeeting() async throws {
+        let source = UUID(), target = UUID()
+        let store = try await groupingStore(meeting: source)
+        let extractor = DualVoiceprintExtractor(primary: GroupingTestExtractor())
+        let library = LocalVoiceprintLibrary(store: store, extractor: extractor, enabled: true)
+        var revisions = Set<UUID>()
+        for count in [16_000, 32_000, 79_999] {
+            let audio = Array(pcm.prefix(count))
+            let own = try await library.observeForGrouping(samples: audio, excludingMeeting: source)
+            XCTAssertNil(own)
+            let cross = try await library.observeForGrouping(samples: audio, excludingMeeting: target)
+            let evidence = try XCTUnwrap(cross)
+            revisions.insert(evidence.revision)
+            XCTAssertEqual(evidence.speechSeconds, Double(count) / 16_000)
+            XCTAssertEqual(evidence.primary.count, 256)
+            XCTAssertEqual(evidence.scores.first?.primary, 1)
+            XCTAssertNil(evidence.secondary)
+            XCTAssertNil(evidence.direct)
+            XCTAssertNil(evidence.audioDigest)
+            do { try await library.enroll(name: "乙", samples: audio, consent: true); XCTFail() }
+            catch { XCTAssertEqual(error as? VoiceprintError, .poorAudio) }
+            do { _ = try await library.observe(samples: audio); XCTFail() }
+            catch { XCTAssertEqual(error as? VoiceprintError, .poorAudio) }
+        }
+        XCTAssertEqual(revisions.count, 1)
+        XCTAssertEqual(store.state.withLock { $0.saves }, 1)
+    }
+
+    func testShortTurnsRejectInvalidDurationSignalAndInsufficientOrInflatedSpeech() async throws {
+        let invalid: [[Float]] = [Array(pcm.prefix(15_999)), pcm, Array(repeating: .nan, count: 16_000),
+                                  Array(repeating: 0, count: 16_000), Array(repeating: 1, count: 16_000)]
+        for audio in invalid {
+            XCTAssertThrowsError(try VoiceprintQuality.shortSignal(audio))
+        }
+        let store = try await groupingStore(meeting: UUID())
+        for speech in [0.9, 1.1, 2.1, .nan] {
+            let library = LocalVoiceprintLibrary(store: store, extractor: GroupingTestExtractor(speech: speech),
+                                                 enabled: true)
+            let result = try await library.observeForGrouping(samples: Array(pcm.prefix(32_000)), excludingMeeting: UUID())
+            XCTAssertNil(result)
+        }
+    }
+
+    func testShortTurnDiscardsEvidenceWhenLibraryChangesDuringExtraction() async throws {
+        let store = try await groupingStore(meeting: UUID())
+        let extractor = VoiceprintBlockedExtractor()
+        let library = LocalVoiceprintLibrary(store: store, extractor: extractor, enabled: true)
+        let audio = Array(pcm.prefix(32_000))
+        let task = Task { try await library.observeForGrouping(samples: audio, excludingMeeting: UUID()) }
+        await extractor.waitUntilEntered()
+        await library.setEnabled(false)
+        await library.setEnabled(true)
+        await extractor.release()
+        do { _ = try await task.value; XCTFail() }
+        catch { XCTAssertEqual(error as? VoiceprintError, .staleOperation) }
+    }
 
     func testDefaultOffAndExplicitConsentAreRequired() async throws {
         let store = VoiceprintTestStore()

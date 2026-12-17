@@ -830,6 +830,46 @@ final class MeetingDocumentsUseCaseTests: XCTestCase {
         XCTAssertTrue(fixture.archiver.contents.isEmpty)
     }
 
+    func testCancelledSummaryIgnoresLateSuccessfulResponse() async throws {
+        let fixture = try makeFixture(notionEnabled: false, blockSummaryGeneration: true)
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        let initial = try fixture.repository.meeting(id: id)
+        let revision = initial.contentRevision
+        let state = initial.state
+        let task = Task { try await fixture.useCase.generate(meetingID: id, kind: .summary) }
+        await fixture.summaryGenerator.waitUntilStarted()
+        task.cancel()
+        await fixture.summaryGenerator.finishBlockingCall()
+        do { try await task.value; XCTFail("Cancelled generation persisted a late response") }
+        catch is CancellationError {}
+        let after = try fixture.repository.meeting(id: id)
+        XCTAssertEqual(after.contentRevision, revision)
+        XCTAssertEqual(after.state, state)
+        XCTAssertNil(after.summary)
+        XCTAssertEqual(fixture.useCase.operation, .idle)
+    }
+
+    func testCancelledMinutesIgnoresLateSuccessfulResponse() async throws {
+        let fixture = try makeFixture(notionEnabled: false, blockMinutesGeneration: true)
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        let initial = try fixture.repository.meeting(id: id)
+        let revision = initial.contentRevision
+        let state = initial.state
+        let task = Task { try await fixture.useCase.generate(meetingID: id, kind: .detailedMinutes) }
+        await fixture.minutesGenerator.waitUntilStarted()
+        task.cancel()
+        await fixture.minutesGenerator.finishBlockingCall()
+        do { try await task.value; XCTFail("Cancelled generation persisted a late response") }
+        catch is CancellationError {}
+        let after = try fixture.repository.meeting(id: id)
+        XCTAssertEqual(after.contentRevision, revision)
+        XCTAssertEqual(after.state, state)
+        XCTAssertNil(after.detailedMinutes)
+        XCTAssertEqual(fixture.useCase.operation, .idle)
+    }
+
     func testGenerationCancellationRestoresStableStateAndPropagatesOriginalError()
         async throws {
         for cancellation in [
@@ -921,6 +961,27 @@ final class MeetingDocumentsUseCaseTests: XCTestCase {
             )
             XCTAssertEqual(meeting.state, .summaryReady)
         }
+    }
+
+    func testCodexGeneratesBothDocumentsWithoutDeepSeekCredentialsAndDoesNotFallBack() async throws {
+        let fixture = try makeFixture()
+        try fixture.credentials.delete(.deepSeekAPIKey)
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        fixture.settings.codexDocuments = true
+        for kind in [MeetingDocumentKind.summary, .detailedMinutes] {
+            try await fixture.useCase.generate(meetingID: id, kind: kind)
+        }
+        let meeting = try fixture.repository.meeting(id: id)
+        XCTAssertEqual(meeting.summary?.model, CodexClient.model)
+        XCTAssertEqual(meeting.detailedMinutes?.model, CodexClient.model)
+        fixture.settings.codexDocuments = false
+        await assertThrows(.missingDeepSeekCredential) {
+            try await fixture.useCase.generate(meetingID: id, kind: .summary)
+        }
+        let models = await fixture.summaryGenerator.requestedModels()
+        XCTAssertEqual(models, [CodexClient.model])
+        XCTAssertEqual(meeting.summary?.model, CodexClient.model)
     }
 
     func testGenerationSnapshotsModelForRequestAndPersistence() async throws {
@@ -1597,4 +1658,222 @@ private final class DocumentSaveFailureController: @unchecked Sendable {
 
 private enum DocumentInjectedError: Error {
     case persistence
+}
+
+@MainActor
+private final class InactiveDocumentActions: SummarizeAndArchiving, MeetingTitleUpdating {
+    func execute(meetingID: UUID) async throws { XCTFail("Recovery must not start generation") }
+    func updateTitle(meetingID: UUID, title: String) async throws { XCTFail("Unexpected rename") }
+}
+
+private extension DocumentFixture {
+    func detail(_ id: UUID) -> MeetingDetailViewModel {
+        let actions = InactiveDocumentActions()
+        let viewModel = MeetingDetailViewModel(meetingID: id, repository: repository, settingsStore: settings,
+            action: actions, documentManager: useCase, titleUpdater: actions)
+        viewModel.load()
+        return viewModel
+    }
+}
+
+extension MeetingDocumentsUseCaseTests {
+    func testReopeningOrphanedSummaryEnablesBothButtonsWithoutSendingAnything() async throws {
+        let fixture = try makeFixture()
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        try fixture.repository.updateMeetingState(id: id, state: .summarizing)
+        let meeting = try fixture.repository.meeting(id: id)
+        let revision = meeting.contentRevision, updated = meeting.updatedAt
+        let viewModel = fixture.detail(id)
+        XCTAssertEqual(meeting.state, .ready)
+        XCTAssertTrue(viewModel.canGenerateSelectedDocument)
+        viewModel.selectedDocumentKind = .detailedMinutes
+        XCTAssertTrue(viewModel.canGenerateSelectedDocument)
+        XCTAssertEqual(meeting.contentRevision, revision)
+        XCTAssertEqual(meeting.updatedAt, updated)
+        XCTAssertNil(meeting.summary)
+        let calls = await fixture.summaryGenerator.callCount()
+        XCTAssertEqual(calls, 0)
+        viewModel.selectedDocumentKind = .summary
+        viewModel.startDocumentGeneration()
+        await viewModel.waitForGeneration()
+        XCTAssertEqual(meeting.summary?.overview, Self.summary.overview)
+        XCTAssertEqual(meeting.state, .summaryReady)
+    }
+
+    func testInterruptedSyncKeepsDocumentsAndAllowsExplicitRetry() async throws {
+        let fixture = try makeFixture()
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        try fixture.repository.saveGeneratedSummary(meetingID: id, generated: Self.summary, model: "existing")
+        let meeting = try fixture.repository.meeting(id: id)
+        _ = try fixture.repository.beginNotionSync(meetingID: id, contentRevision: meeting.contentRevision)
+        let viewModel = fixture.detail(id)
+        XCTAssertEqual(meeting.notionSyncState, .failed)
+        XCTAssertTrue(viewModel.canSyncMeetingToNotion)
+        XCTAssertEqual(meeting.summary?.overview, Self.summary.overview)
+        XCTAssertEqual(meeting.state, .summaryReady)
+    }
+}
+
+extension MeetingDocumentsUseCaseTests {
+    func testDetailReopenAndStartupScanNeverUnlockActiveJobAndCancellationEnablesRetry() async throws {
+        let gate = MeetingOperationGate()
+        let fixture = try makeFixture(operationGate: gate, blockSummaryGeneration: true)
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        let detail = fixture.detail(id)
+        fixture.settings.automaticSummary = true
+        detail.startDocumentGeneration(automatic: true)
+        await fixture.summaryGenerator.waitUntilStarted()
+        let second = fixture.detail(id)
+        XCTAssertFalse(second.canGenerateSelectedDocument)
+        let meeting = try fixture.repository.meeting(id: id)
+        XCTAssertEqual(meeting.state, .summarizing)
+        XCTAssertFalse(try fixture.repository.recoverInterruptedDocumentWork(for: meeting, gate: gate))
+        detail.cancelGeneration()
+        await fixture.summaryGenerator.finishBlockingCall()
+        await detail.waitForGeneration()
+        second.load()
+        XCTAssertEqual(meeting.state, .ready)
+        XCTAssertNil(meeting.summary)
+        XCTAssertNil(detail.generationProgress)
+        XCTAssertTrue(detail.canGenerateSelectedDocument)
+        XCTAssertTrue(second.canGenerateSelectedDocument)
+        XCTAssertFalse(gate.isActive(for: id))
+        detail.selectedDocumentKind = .detailedMinutes
+        detail.startDocumentGeneration()
+        await detail.waitForGeneration()
+        XCTAssertEqual(meeting.detailedMinutes?.overview, Self.minutes.overview)
+    }
+
+    func testInterruptedRegenerationKeepsManualMinutesAndTheirRevision() async throws {
+        let fixture = try makeFixture()
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        try fixture.repository.saveGeneratedDetailedMinutes(meetingID: id, generated: Self.minutes, model: "original", promptVersion: 1)
+        try fixture.repository.updateDetailedMinutesManually(meetingID: id, value: Self.detailedMinutes(overview: "人工保留"))
+        try fixture.repository.updateMeetingState(id: id, state: .summarizing)
+        let meeting = try fixture.repository.meeting(id: id)
+        let revision = meeting.detailedMinutes?.contentRevision
+        let detail = fixture.detail(id)
+        detail.selectedDocumentKind = .detailedMinutes
+        XCTAssertEqual(meeting.state, .summaryReady)
+        XCTAssertTrue(detail.canGenerateSelectedDocument)
+        XCTAssertTrue(detail.selectedDocumentRequiresRegenerationConfirmation)
+        await detail.generateSelectedDocument()
+        XCTAssertEqual(meeting.detailedMinutes?.overview, "人工保留")
+        XCTAssertEqual(meeting.detailedMinutes?.contentRevision, revision)
+        XCTAssertTrue(fixture.archiver.contents.isEmpty)
+    }
+
+    func testInterruptedRegenerationOfArchivedSummaryPreservesArchiveAndDoesNotSync() async throws {
+        let fixture = try makeFixture()
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        try fixture.repository.saveGeneratedSummary(meetingID: id, generated: Self.summary, model: "saved")
+        try fixture.repository.completeDocumentArchive(meetingID: id, kind: .summary)
+        let meeting = try fixture.repository.meeting(id: id)
+        let revision = meeting.summary?.archivedContentRevision
+        try fixture.repository.updateMeetingState(id: id, state: .summarizing)
+        let detail = fixture.detail(id)
+        XCTAssertEqual(meeting.state, .archived)
+        XCTAssertEqual(meeting.summary?.archivedContentRevision, revision)
+        XCTAssertTrue(detail.canGenerateSelectedDocument)
+        XCTAssertTrue(fixture.archiver.contents.isEmpty)
+    }
+
+    func testInterruptedDocumentArchiveRetainsCheckpointAndOtherDocument() async throws {
+        let fixture = try makeFixture()
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        try fixture.repository.saveGeneratedSummary(meetingID: id, generated: Self.summary, model: "saved")
+        try fixture.repository.saveGeneratedDetailedMinutes(meetingID: id, generated: Self.minutes, model: "saved", promptVersion: 1)
+        try fixture.repository.completeDocumentArchive(meetingID: id, kind: .summary)
+        try fixture.repository.initializeNotionArchivePage(meetingID: id, pageID: "kept", pageURL: "https://example.org/")
+        try fixture.repository.updateDocumentArchiveState(meetingID: id, kind: .detailedMinutes,
+            archiveState: .archiving, meetingState: .archiving)
+        let meeting = try fixture.repository.meeting(id: id)
+        let checkpoint = meeting.archiveCheckpoint
+        let detail = fixture.detail(id)
+        XCTAssertTrue(detail.canGenerateSelectedDocument)
+        XCTAssertEqual(meeting.state, .summaryReady)
+        XCTAssertEqual(meeting.summary?.archiveState, .archived)
+        XCTAssertEqual(meeting.detailedMinutes?.archiveState, .failed)
+        XCTAssertTrue(checkpoint === meeting.archiveCheckpoint)
+        XCTAssertEqual(meeting.notionPageID, "kept")
+        XCTAssertTrue(fixture.archiver.kinds.isEmpty)
+        XCTAssertTrue(fixture.archiver.contents.isEmpty)
+    }
+
+    func testRecoverySaveFailureLeavesReadableMeetingAndRetryCanComplete() throws {
+        let failure = DocumentSaveFailureController()
+        let fixture = try makeFixture(saveFailureController: failure)
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        try fixture.repository.saveGeneratedSummary(meetingID: id, generated: Self.summary, model: "original")
+        let meeting = try fixture.repository.meeting(id: id)
+        try fixture.repository.updateDocumentArchiveState(meetingID: id, kind: .summary,
+            archiveState: .archiving, meetingState: .archiving)
+        _ = try fixture.repository.beginNotionSync(meetingID: id, contentRevision: meeting.contentRevision)
+        failure.fail(afterSuccessfulSaves: 0)
+        let detail = fixture.detail(id)
+        XCTAssertTrue(detail.documentRecoveryFailed)
+        XCTAssertEqual(detail.meeting?.state, .archiving)
+        XCTAssertEqual(meeting.summary?.archiveState, .archiving)
+        XCTAssertEqual(meeting.notionSyncState, .syncing)
+        XCTAssertEqual(meeting.summary?.overview, Self.summary.overview)
+        detail.load()
+        XCTAssertFalse(detail.documentRecoveryFailed)
+        XCTAssertTrue(detail.canGenerateSelectedDocument)
+        XCTAssertEqual(meeting.summary?.archiveState, .failed)
+        XCTAssertEqual(meeting.notionSyncState, .failed)
+        XCTAssertTrue(detail.canSyncMeetingToNotion)
+    }
+
+    func testDirectRetryAfterRelaunchAndMeetingWithoutTranscript() async throws {
+        let fixture = try makeFixture()
+        let id = try fixture.makeMeeting()
+        try fixture.repository.updateMeetingState(id: id, state: .summarizing)
+        let detail = fixture.detail(id)
+        XCTAssertEqual(detail.meeting?.state, .ready)
+        XCTAssertFalse(detail.canGenerateSelectedDocument)
+        try fixture.addFinalTranscript(to: id)
+        try fixture.repository.updateMeetingState(id: id, state: .summarizing)
+        try await fixture.useCase.generate(meetingID: id, kind: .detailedMinutes)
+        let meeting = try fixture.repository.meeting(id: id)
+        XCTAssertEqual(meeting.detailedMinutes?.overview, Self.minutes.overview)
+        XCTAssertEqual(meeting.state, .summaryReady)
+    }
+}
+
+extension MeetingDocumentsUseCaseTests {
+    func testAutomaticCodexSummaryUsesOneModelAndNextMinutesUseChangedModel() async throws {
+        let fixture = try makeFixture(notionEnabled: false, blockSummaryGeneration: true)
+        try fixture.credentials.delete(.deepSeekAPIKey)
+        let id = try fixture.makeMeeting()
+        try fixture.addFinalTranscript(to: id)
+        let first = CodexSelection(modelID: "first-model", effort: "low")
+        let next = CodexSelection(modelID: "next-model", effort: "high")
+        fixture.settings.codexDocuments = true
+        fixture.settings.codexDocumentSelection = first
+        fixture.settings.automaticSummary = true
+        let detail = fixture.detail(id)
+        detail.startDocumentGeneration(automatic: true)
+        await fixture.summaryGenerator.waitUntilStarted()
+        XCTAssertTrue(detail.generationProgress?.contains("first-model") == true)
+        fixture.settings.codexDocumentSelection = next
+        await fixture.summaryGenerator.finishBlockingCall()
+        await detail.waitForGeneration()
+        let models = await fixture.summaryGenerator.requestedModels()
+        XCTAssertEqual(models, [first.generationModel])
+        let meeting = try fixture.repository.meeting(id: id)
+        XCTAssertEqual(meeting.summary?.model, first.generationModel)
+        detail.selectedDocumentKind = .detailedMinutes
+        detail.startDocumentGeneration()
+        await detail.waitForGeneration()
+        XCTAssertEqual(meeting.detailedMinutes?.model, next.generationModel)
+        XCTAssertEqual(meeting.summary?.model, first.generationModel)
+        XCTAssertNil(detail.generationProgress)
+    }
 }

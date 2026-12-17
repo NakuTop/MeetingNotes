@@ -92,4 +92,5 @@ struct GeneratedDetailedMinutes: Codable, Equatable, Sendable {
     let decisions: [String]
     let actionItems: [ActionItem]
     let openQuestions: [String]
+    var citations: [MeetingCitation]? = nil
 }

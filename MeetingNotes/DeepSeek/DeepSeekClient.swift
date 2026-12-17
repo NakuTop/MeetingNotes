@@ -2,6 +2,7 @@ import Foundation
 
 struct DeepSeekClient: Sendable {
     private let apiKey: String
+    private let codexDocument: @Sendable (String, CodexSelection) async throws -> String
     private let httpClient: any HTTPClient
     private let baseURL: URL
     private let chunker: SummaryInputChunker
@@ -15,9 +16,11 @@ struct DeepSeekClient: Sendable {
         httpClient: any HTTPClient,
         baseURL: URL = URL(string: "https://api.deepseek.com")!,
         chunker: SummaryInputChunker = SummaryInputChunker(),
-        detailedMinutesLimits: DetailedMinutesInputLimits = .init()
+        detailedMinutesLimits: DetailedMinutesInputLimits = .init(),
+        codexDocument: @escaping @Sendable (String, CodexSelection) async throws -> String = CodexClient.document
     ) {
         self.apiKey = apiKey
+        self.codexDocument = codexDocument
         self.httpClient = httpClient
         self.baseURL = baseURL
         self.chunker = chunker
@@ -49,10 +52,31 @@ struct DeepSeekClient: Sendable {
         input: MeetingSummaryInput,
         model: String
     ) async throws -> GeneratedMeetingSummary {
+        let direct = try MeetingSummaryPrompt.userMessage(for: input)
+        if direct.utf8.count > LongMeetingPackets.bytes {
+            let packets = try LongMeetingPackets.plan(input)
+            var partials: [GeneratedMeetingSummary] = []
+            for (i, message) in packets.messages.enumerated() {
+                try Task.checkCancellation()
+                await DocumentRun.progress?("正在总结第 \(i+1) / \(packets.messages.count) 段")
+                partials.append(try await requestSummary(userMessage: message, model: model))
+            }
+            var result: GeneratedMeetingSummary
+            if partials.count == 1 { result = partials[0] }
+            else {
+                await DocumentRun.progress?("正在合并 \(partials.count) 段总结")
+                let payload = try MeetingSummaryPrompt.aggregationMessage(partialSummaries: partials,
+                    title: input.title, bookmarks: input.bookmarks, userNotes: input.userNotes)
+                guard payload.utf8.count <= detailedMinutesLimits.aggregateByteLimit else { throw DeepSeekClientError.inputTooLarge }
+                result = try await requestSummary(userMessage: payload, model: model)
+            }
+            result.citations = packets.restored(result.citations)
+            return result
+        }
         let chunks = chunker.chunks(input.transcripts)
         guard chunks.count > 1 else {
             return try await requestSummary(
-                userMessage: try MeetingSummaryPrompt.userMessage(for: input),
+                userMessage: direct,
                 model: model
             )
         }
@@ -94,6 +118,27 @@ struct DeepSeekClient: Sendable {
         input: MeetingSummaryInput,
         model: String
     ) async throws -> GeneratedDetailedMinutes {
+        if detailedMinutesLimits == DetailedMinutesInputLimits(),
+           try DetailedMinutesPrompt.userMessage(for: input).utf8.count > detailedMinutesLimits.requestByteLimit {
+            let packets = try LongMeetingPackets.plan(input, limit: detailedMinutesLimits.requestByteLimit)
+            var partials: [GeneratedDetailedMinutes] = []
+            for (i, message) in packets.messages.enumerated() {
+                try Task.checkCancellation()
+                await DocumentRun.progress?("正在整理第 \(i+1) / \(packets.messages.count) 段纪要")
+                partials.append(try await requestDetailedMinutes(userMessage: message, model: model))
+            }
+            var result: GeneratedDetailedMinutes
+            if partials.count == 1 { result = partials[0] }
+            else {
+                await DocumentRun.progress?("正在合并 \(partials.count) 段纪要")
+                let payload = try DetailedMinutesPrompt.aggregationMessage(partialMinutes: partials,
+                    bookmarks: input.bookmarks, userNotes: input.userNotes)
+                guard payload.utf8.count <= detailedMinutesLimits.aggregateByteLimit else { throw DeepSeekClientError.inputTooLarge }
+                result = try await requestDetailedMinutes(userMessage: payload, model: model)
+            }
+            result.citations = packets.restored(result.citations)
+            return result
+        }
         switch try detailedMinutesChunker.plan(for: input) {
         case .direct(let userMessage):
             return try await requestDetailedMinutes(
@@ -168,6 +213,19 @@ struct DeepSeekClient: Sendable {
         model: String,
         maxTokens: Int
     ) async throws -> Response {
+        try Task.checkCancellation()
+        if apiKey.isEmpty {
+            guard let selection = CodexSelection(generationModel: model) else {
+                throw CodexFailure(message: "模型选择无效，请重新选择生成服务和模型。")
+            }
+            // Use exactly the same chunking and JSON validation for both providers.
+            let result = try await codexDocument(systemMessage + "\n会议材料 JSON\n" + userMessage, selection)
+            try Task.checkCancellation()
+            guard let start = result.firstIndex(of: "{"), let end = result.lastIndex(of: "}"), start < end else {
+                throw DeepSeekClientError.invalidResponse
+            }
+            return try decoder.decode(Response.self, from: Data(result[start...end].utf8))
+        }
         var request = URLRequest(
             url: baseURL.appendingPathComponent("chat/completions"),
             timeoutInterval: 60

@@ -7,6 +7,15 @@ enum TranscriptSpeakerLabelPolicy {
         customNames: [String: String] = [:],
         attributionStatus: SpeakerAttributionStatus? = nil
     ) -> String? {
+        if attributionStatus == .overlapping { return "多人同时发言" }
+        if attributionStatus == .uncertain { return "待确认" }
+        if attributionStatus == .inferred {
+            guard let speakerID,
+                  let candidate = label(speakerID: speakerID, source: source, customNames: customNames) else {
+                return "待确认"
+            }
+            return candidate + "（推测）"
+        }
         guard let speakerID else { return nil }
         if let customName = customNames[speakerID]?.trimmingCharacters(
             in: .whitespacesAndNewlines

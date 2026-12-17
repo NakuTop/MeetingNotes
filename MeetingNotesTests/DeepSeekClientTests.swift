@@ -1155,3 +1155,53 @@ private func makeDetailedChatResponse(
     )
     return (data, response)
 }
+
+private actor DocumentCodexProbe {
+    var models: [CodexSelection] = []
+    func reply(_ selection: CodexSelection) throws -> String {
+        models.append(selection)
+        let summary = GeneratedMeetingSummary(suggestedTitle: "测试", overview: "摘要", keyPoints: [],
+                                              decisions: [], actionItems: [], bookmarkInsights: [])
+        return String(decoding: try JSONEncoder().encode(summary), as: UTF8.self)
+    }
+}
+
+extension DeepSeekClientTests {
+    func testEveryCodexSummaryChunkAndAggregationUseSameSelectionAndNoDeepSeek() async throws {
+        let http = RepeatingSummaryHTTPClient()
+        let probe = DocumentCodexProbe()
+        let client = DeepSeekClient(apiKey: "", httpClient: http, chunker: SummaryInputChunker(characterBudget: 5),
+                                    codexDocument: { _, selection in try await probe.reply(selection) })
+        let input = MeetingSummaryInput(title: "长会议", transcripts: [
+            .init(startTime: 0, endTime: 1, text: "11111"),
+            .init(startTime: 1, endTime: 2, text: "22222"),
+            .init(startTime: 2, endTime: 3, text: "33333")
+        ], bookmarks: [])
+        let selected = CodexSelection(modelID: "sample", effort: "medium")
+        _ = try await client.summarize(input: input, model: selected.generationModel)
+        let calls = await probe.models
+        let requests = await http.requestBodies()
+        XCTAssertEqual(calls, Array(repeating: selected, count: 4))
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testInvalidSelectionAndCodexFailureDoNotRetryWithAnotherProvider() async throws {
+        let http = RepeatingSummaryHTTPClient()
+        let client = DeepSeekClient(apiKey: "", httpClient: http, codexDocument: { _, _ in
+            throw CodexFailure(message: "模型不可用")
+        })
+        let input = MeetingSummaryInput(title: "测试", transcripts: [
+            .init(startTime: 0, endTime: 1, text: "测试")
+        ], bookmarks: [])
+        for model in ["Codex · --invalid", "Codex · sample · low"] {
+            do {
+                _ = try await client.summarize(input: input, model: model)
+                XCTFail("Expected a closed failure")
+            } catch let error as CodexFailure {
+                XCTAssertTrue(error.message.contains(model.contains("invalid") ? "选择无效" : "不可用"))
+            }
+        }
+        let requests = await http.requestBodies()
+        XCTAssertTrue(requests.isEmpty)
+    }
+}

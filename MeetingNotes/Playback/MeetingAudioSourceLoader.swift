@@ -274,6 +274,15 @@ actor MeetingAudioSourceLoader {
         )
     }
 
+    // A scan may reuse validated headers, never a different timeline.
+    func confirmManifest(_ source: MeetingAudioSource, track: AudioTrack) async throws {
+        try Task.checkCancellation()
+        let current = try await fileStore.loadManifest(meetingID: source.meetingID, track: track)
+        guard Self.manifestSignature(for: current) == source.manifestSignature else {
+            throw MeetingAudioSourceLoaderError.unreadableManifest
+        }
+    }
+
     func confirmSegmentIdentity(
         in source: MeetingAudioSource,
         segmentIndex: Int

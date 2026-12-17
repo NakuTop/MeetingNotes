@@ -22,7 +22,7 @@ struct TranscriptDisplayTurn: Identifiable, Equatable {
     let startTime: TimeInterval
     let endTime: TimeInterval
     let text: String
-    let speakerID: String?
+    var speakerID: String?
     let source: TranscriptAudioSource
     let isHighlighted: Bool
     var attributionStatus: SpeakerAttributionStatus? = nil
@@ -50,7 +50,7 @@ enum TranscriptSpeakerDisplayPolicy {
         attributionStatus: SpeakerAttributionStatus? = nil
     ) -> TranscriptSpeakerBadge? {
         guard let label = TranscriptSpeakerLabelPolicy.label(
-            speakerID: speakerID ?? AutomaticSpeakerAttribution.defaultID(for: source),
+            speakerID: attributionStatus == .inferred ? speakerID : speakerID ?? AutomaticSpeakerAttribution.defaultID(for: source),
             source: source,
             customNames: customNames,
             attributionStatus: attributionStatus
@@ -60,6 +60,19 @@ enum TranscriptSpeakerDisplayPolicy {
             paletteIndex: paletteIndex(speakerID: speakerID),
             isLocalUser: source == .microphone
         )
+    }
+
+    static func localizedHint(for turn: TranscriptDisplayTurn, match: PreparedVoice?) -> String? {
+        guard turn.attributionStatus == .attributed, turn.sourceEvidence != .possibleEcho,
+              let match, match.groupOnly, !match.automatic, !turn.transcriptIDs.isEmpty,
+              turn.transcriptIDs.allSatisfy({ match.replay[$0] != nil }) else { return nil }
+        return match.suggestion.name
+    }
+
+    static func applyingVoice(_ name: String?, to badge: TranscriptSpeakerBadge?,
+                              status: SpeakerAttributionStatus?, evidence: SpeakerSourceEvidence?) -> TranscriptSpeakerBadge? {
+        guard let badge, let name, status == .attributed, evidence != .possibleEcho else { return badge }
+        return TranscriptSpeakerBadge(label: name + "（声纹）", paletteIndex: badge.paletteIndex, isLocalUser: badge.isLocalUser)
     }
 
     private static func paletteIndex(speakerID: String?) -> Int {
@@ -86,38 +99,41 @@ enum TranscriptDisplayPolicy {
     static func entries(
         from transcripts: [CanonicalTranscriptEntry]
     ) -> [TranscriptDisplayEntry] {
-        transcripts
-            .sorted {
-                if $0.startTime == $1.startTime {
-                    return $0.endTime < $1.endTime
-                }
-                return $0.startTime < $1.startTime
-            }
-            .compactMap { transcript in
-                let text = TranscriptTextSanitizer.nonEmpty(transcript.text)
-                // An emptied manual edit must retain its native editor and
-                // undo target after autosave. Empty generated rows stay hidden.
-                guard text != nil || transcript.isManuallyEdited else {
-                    return nil
-                }
-                return TranscriptDisplayEntry(
-                    id: transcript.id,
-                    correctionID: transcript.isManuallyEdited
-                        ? transcript.id
-                        : nil,
-                    transcriptIDs: transcript.transcriptIDs.isEmpty
-                        ? [transcript.id]
-                        : transcript.transcriptIDs,
-                    startTime: transcript.startTime,
-                    endTime: transcript.endTime,
-                    text: text ?? "",
-                    speakerID: transcript.speakerID,
-                    source: transcript.source,
-                    attributionStatus: transcript.attributionStatus,
-                    sourceEvidence: transcript.sourceEvidence,
-                    reviewHint: transcript.reviewHint
-                )
-            }
+        ordered(transcripts).compactMap { displayEntry($0) }
+    }
+
+    private static func ordered(
+        _ entries: [CanonicalTranscriptEntry]
+    ) -> [CanonicalTranscriptEntry] {
+        func precedes(_ a: CanonicalTranscriptEntry, _ b: CanonicalTranscriptEntry) -> Bool {
+            a.startTime == b.startTime ? a.endTime < b.endTime : a.startTime < b.startTime
+        }
+        // Canonical projections normally arrive in order. Keep their shared
+        // storage unless an edit or a tie in start times requires a reorder.
+        for i in entries.indices.dropFirst() where precedes(entries[i], entries[i - 1]) {
+            return entries.sorted { precedes($0, $1) }
+        }
+        return entries
+    }
+
+    private static func displayEntry(_ transcript: CanonicalTranscriptEntry) -> TranscriptDisplayEntry? {
+        let text = TranscriptTextSanitizer.nonEmpty(transcript.text)
+        // An emptied manual edit must retain its native editor and
+        // undo target after autosave. Empty generated rows stay hidden.
+        guard text != nil || transcript.isManuallyEdited else { return nil }
+        return TranscriptDisplayEntry(
+            id: transcript.id,
+            correctionID: transcript.isManuallyEdited ? transcript.id : nil,
+            transcriptIDs: transcript.transcriptIDs.isEmpty ? [transcript.id] : transcript.transcriptIDs,
+            startTime: transcript.startTime,
+            endTime: transcript.endTime,
+            text: text ?? "",
+            speakerID: transcript.speakerID,
+            source: transcript.source,
+            attributionStatus: transcript.attributionStatus,
+            sourceEvidence: transcript.sourceEvidence,
+            reviewHint: transcript.reviewHint
+        )
     }
 
     static func turns(
@@ -157,11 +173,17 @@ enum TranscriptDisplayPolicy {
         preservingDraftTargets: [MeetingTranscriptEditTarget] = [],
         uncertainGroupingBoundaries: [TimeInterval] = []
     ) -> [TranscriptDisplayTurn] {
-        let appendedEntries = entries(from: transcripts)
-        guard !appendedEntries.isEmpty else { return existingTurns }
+        guard !transcripts.isEmpty else { return existingTurns }
+        let appendedEntries = ordered(transcripts).lazy.compactMap { displayEntry($0) }
+        // Read each SwiftData bookmark once. Equal radii put the ends of
+        // these windows in the same order as the starts, even at time zero.
+        let windows = bookmarks.map { BookmarkWindow(bookmarkTime: $0.timestamp) }
+            .sorted { $0.bookmarkTime < $1.bookmarkTime }
+        var nextWindow = 0
         let annotationBoundaries = uncertainGroupingBoundaries.filter(\.isFinite).sorted()
-        let draftScopes = preservingDraftTargets.map {
-            Set($0.transcriptIDs)
+        var draftScopes: [UUID: Set<Int>] = [:]
+        for (index, target) in preservingDraftTargets.enumerated() {
+            for id in target.transcriptIDs { draftScopes[id, default: []].insert(index) }
         }
         var turns = existingTurns
         var current = turns.popLast().map {
@@ -175,7 +197,12 @@ enum TranscriptDisplayPolicy {
         }
 
         for entry in appendedEntries {
-            let highlighted = isHighlighted(entry, bookmarks: bookmarks)
+            while nextWindow < windows.count && windows[nextWindow].range.upperBound < entry.startTime {
+                nextWindow += 1
+            }
+            let highlighted = nextWindow < windows.count && windows[nextWindow].intersects(
+                transcriptStart: entry.startTime, transcriptEnd: entry.endTime
+            )
             let membership = draftMembership(
                 transcriptIDs: entry.transcriptIDs,
                 scopes: draftScopes
@@ -212,11 +239,11 @@ enum TranscriptDisplayPolicy {
         var transcriptIDs: [UUID]
         let startTime: TimeInterval
         var endTime: TimeInterval
-        var textParts: [String]
+        var text: String
         let speakerID: String?
         let source: TranscriptAudioSource
         let isHighlighted: Bool
-        let draftMembership: [Bool]
+        let draftMembership: Set<Int>
         var attributionStatus: SpeakerAttributionStatus?
         var sourceEvidence: SpeakerSourceEvidence?
         var reviewHint: SpeakerReviewHint?
@@ -224,14 +251,14 @@ enum TranscriptDisplayPolicy {
         init(
             entry: TranscriptDisplayEntry,
             highlighted: Bool,
-            draftMembership: [Bool]
+            draftMembership: Set<Int>
         ) {
             canonicalEntryID = entry.id
             correctionID = entry.correctionID
             transcriptIDs = entry.transcriptIDs
             startTime = entry.startTime
             endTime = entry.endTime
-            textParts = [entry.text]
+            text = entry.text
             speakerID = entry.speakerID
             source = entry.source
             isHighlighted = highlighted
@@ -241,13 +268,13 @@ enum TranscriptDisplayPolicy {
             reviewHint = entry.reviewHint
         }
 
-        init(turn: TranscriptDisplayTurn, draftMembership: [Bool]) {
+        init(turn: TranscriptDisplayTurn, draftMembership: Set<Int>) {
             canonicalEntryID = turn.canonicalEntryID
             correctionID = turn.correctionID
             transcriptIDs = turn.transcriptIDs
             startTime = turn.startTime
             endTime = turn.endTime
-            textParts = [turn.text]
+            text = turn.text
             speakerID = turn.speakerID
             source = turn.source
             isHighlighted = turn.isHighlighted
@@ -260,7 +287,7 @@ enum TranscriptDisplayPolicy {
         func canAppend(
             _ entry: TranscriptDisplayEntry,
             highlighted: Bool,
-            draftMembership: [Bool],
+            draftMembership: Set<Int>,
             uncertainGroupingBoundaries: [TimeInterval]
         ) -> Bool {
             let sameKnownSpeaker = speakerID != nil && speakerID == entry.speakerID
@@ -272,8 +299,12 @@ enum TranscriptDisplayPolicy {
                   entry.correctionID == nil else {
                 return false
             }
-            // Keep editor/correction boundaries intact, but confidence changes
-            // and pauses alone must not fragment one person's consecutive turn.
+            // An override and its "restore automatic" action belong only to
+            // the rows the user selected, even if adjacent IDs now agree.
+            if attributionStatus != entry.attributionStatus {
+                let boundaries: [SpeakerAttributionStatus?] = [.manuallyAssigned, .uncertain, .inferred, .overlapping]
+                if boundaries.contains(attributionStatus) || boundaries.contains(entry.attributionStatus) { return false }
+            }
             if sameUncertainCandidate, entry.startTime < endTime - 0.02 { return false }
             var lower = 0, upper = uncertainGroupingBoundaries.count
             while lower < upper {
@@ -291,11 +322,9 @@ enum TranscriptDisplayPolicy {
         mutating func append(_ entry: TranscriptDisplayEntry) {
             transcriptIDs.append(contentsOf: entry.transcriptIDs)
             endTime = max(endTime, entry.endTime)
-            textParts.append(entry.text)
-            if attributionStatus != entry.attributionStatus {
-                attributionStatus = attributionStatus == .manuallyAssigned || entry.attributionStatus == .manuallyAssigned
-                    ? .manuallyAssigned : .inferred
-            }
+            text.append(" ")
+            text.append(entry.text)
+            if attributionStatus != entry.attributionStatus { attributionStatus = .inferred }
             if sourceEvidence != entry.sourceEvidence {
                 sourceEvidence = sourceEvidence == .possibleEcho || entry.sourceEvidence == .possibleEcho ? .possibleEcho : .mixed
             }
@@ -309,7 +338,7 @@ enum TranscriptDisplayPolicy {
                 transcriptIDs: transcriptIDs,
                 startTime: startTime,
                 endTime: endTime,
-                text: textParts.joined(separator: " "),
+                text: text,
                 speakerID: speakerID,
                 source: source,
                 isHighlighted: isHighlighted,
@@ -322,34 +351,31 @@ enum TranscriptDisplayPolicy {
 
     private static func draftMembership(
         transcriptIDs: [UUID],
-        scopes: [Set<UUID>]
-    ) -> [Bool] {
-        scopes.map { scope in
-            transcriptIDs.contains(where: scope.contains)
+        scopes: [UUID: Set<Int>]
+    ) -> Set<Int> {
+        guard !scopes.isEmpty else { return [] }
+        if transcriptIDs.count == 1 { return scopes[transcriptIDs[0]] ?? [] }
+        var matches: Set<Int> = []
+        for id in transcriptIDs {
+            if let memberships = scopes[id] { matches.formUnion(memberships) }
         }
-    }
-
-    private static func isHighlighted(
-        _ entry: TranscriptDisplayEntry,
-        bookmarks: [BookmarkRecord]
-    ) -> Bool {
-        bookmarks.contains {
-            BookmarkWindow(bookmarkTime: $0.timestamp).intersects(
-                transcriptStart: entry.startTime,
-                transcriptEnd: entry.endTime
-            )
-        }
+        return matches
     }
 }
 
 struct TranscriptView: View {
     let projection: MeetingTimelineProjectionSnapshot
     var customSpeakerNames: [String: String] = [:]
+    var recognizedSpeakerNames: [String: String] = [:]
+    var locatedVoices: [String: PreparedVoice] = [:]
     var frequentSpeakerNames: [String] = []
     var speakerNameErrorMessage: String?
     var onBeginSpeakerEditing: (() -> Void)?
     var onRenameSpeaker: ((String, String) -> Bool)?
     var onClearSpeakerName: ((String) -> Bool)?
+    var onListen: ((Double, Double) -> Void)?
+    var onRetryClip: ((MeetingTranscriptEditTarget) -> Void)?
+    var onVoice: ((MeetingTranscriptEditTarget) -> Void)?
     var onAssignSpeaker: ((MeetingTranscriptEditTarget, String?, Bool) -> Bool)?
     var onChangeTranscript: ((String, MeetingTranscriptEditTarget) -> Void)?
     var onFlushEdits: (() -> Void)?
@@ -372,7 +398,13 @@ struct TranscriptView: View {
     }
 
     private var speakerOptions: [TranscriptSpeakerOption] {
-        projection.speakerOptions
+        guard !recognizedSpeakerNames.isEmpty else { return projection.speakerOptions }
+        return projection.speakerOptions.map { option in
+            guard customSpeakerNames[option.speakerID] == nil, let name = recognizedSpeakerNames[option.speakerID] else { return option }
+            let badge = TranscriptSpeakerBadge(label: name + " · " + option.badge.label,
+                                               paletteIndex: option.badge.paletteIndex, isLocalUser: option.badge.isLocalUser)
+            return TranscriptSpeakerOption(speakerID: option.speakerID, badge: badge)
+        }
     }
 
     var body: some View {
@@ -382,50 +414,20 @@ struct TranscriptView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
+                let options = speakerOptions
                 LazyVStack(alignment: .leading, spacing: 8) {
                     if let speakerNameErrorMessage {
                         Label(speakerNameErrorMessage, systemImage: "exclamationmark.triangle")
                             .font(.caption).foregroundStyle(.orange)
                     }
-                    if !speakerOptions.isEmpty {
-                        speakerSelector
+                    if !options.isEmpty {
+                        speakerSelector(options)
                             .padding(.bottom, 4)
                     }
 
                     ForEach(timelineItems) { item in
-                        switch item {
-                        case let .transcript(turn):
-                            transcriptRow(turn)
-                        case let .note(note):
-                            MeetingNoteTimelineEventView(
-                                item: note,
-                                text: Binding(
-                                    get: { noteText(note) },
-                                    set: { value in
-                                        onChangeNote?(value, note)
-                                    }
-                                ),
-                                onFlush: onFlushEdits,
-                                onRequestExactReplacement:
-                                    onRequestExactReplacement,
-                                onDelete: onDeleteNote.map { action in
-                                    { action(note) }
-                                }
-                            )
-                        case let .screenshot(screenshot):
-                            MeetingScreenshotTimelineEventView(
-                                item: screenshot,
-                                resolveURL: {
-                                    guard let onResolveScreenshot else {
-                                        return nil
-                                    }
-                                    return await onResolveScreenshot(screenshot)
-                                },
-                                onOpen: { previewURL = $0 },
-                                onDelete: onDeleteScreenshot.map { action in
-                                    { action(screenshot) }
-                                }
-                            )
+                        TranscriptTimelineRow {
+                            timelineRow(item, options: options)
                         }
                     }
                 }
@@ -455,25 +457,106 @@ struct TranscriptView: View {
         .quickLookPreview($previewURL)
     }
 
-    private func transcriptRow(_ turn: TranscriptDisplayTurn) -> some View {
-        let speakerBadge = TranscriptSpeakerDisplayPolicy.badge(
+    @ViewBuilder
+    private func timelineRow(
+        _ item: MeetingTimelineDisplayItem,
+        options: [TranscriptSpeakerOption]
+    ) -> some View {
+        switch item {
+        case let .transcript(turn):
+            transcriptRow(turn, options: options)
+        case let .note(note):
+            MeetingNoteTimelineEventView(
+                item: note,
+                text: Binding(
+                    get: { noteText(note) },
+                    set: { value in
+                        onChangeNote?(value, note)
+                    }
+                ),
+                onFlush: onFlushEdits,
+                onRequestExactReplacement:
+                    onRequestExactReplacement,
+                onDelete: onDeleteNote.map { action in
+                    { action(note) }
+                }
+            )
+        case let .screenshot(screenshot):
+            MeetingScreenshotTimelineEventView(
+                item: screenshot,
+                resolveURL: {
+                    guard let onResolveScreenshot else {
+                        return nil
+                    }
+                    return await onResolveScreenshot(screenshot)
+                },
+                onOpen: { previewURL = $0 },
+                onDelete: onDeleteScreenshot.map { action in
+                    { action(screenshot) }
+                }
+            )
+        }
+    }
+
+    private func transcriptRow(
+        _ turn: TranscriptDisplayTurn,
+        options: [TranscriptSpeakerOption]
+    ) -> some View {
+        let baseBadge = TranscriptSpeakerDisplayPolicy.badge(
             speakerID: turn.speakerID,
             source: turn.source,
             customNames: customSpeakerNames,
-            attributionStatus: turn.attributionStatus
+            attributionStatus: turn.attributionStatus == .inferred &&
+                (turn.reviewHint?.reason == .missingSpeech || turn.reviewHint?.reason == .invalidTiming)
+                    ? .uncertain : turn.attributionStatus
         )
+        let autoName = turn.speakerID.flatMap { customSpeakerNames[$0] == nil ? recognizedSpeakerNames[$0] : nil }
+        let portion = turn.speakerID.flatMap { id -> (String, [Range<Double>])? in
+            guard customSpeakerNames[id] == nil, autoName == nil, let match = locatedVoices[id],
+                  turn.attributionStatus == .attributed, turn.sourceEvidence != .possibleEcho else { return nil }
+            let ranges = Set(turn.transcriptIDs.compactMap { match.replay[$0] }).sorted { $0.lowerBound < $1.lowerBound }
+            return ranges.isEmpty ? nil : (match.suggestion.name,ranges)
+        }
+        let hint = turn.speakerID.flatMap { id in
+            customSpeakerNames[id] == nil ? TranscriptSpeakerDisplayPolicy.localizedHint(
+                for:turn, match:locatedVoices[id]) : nil
+        }
+        let speakerBadge = TranscriptSpeakerDisplayPolicy.applyingVoice(autoName ?? hint.map { "疑似" + $0 }, to: baseBadge,
+            status: turn.attributionStatus, evidence: turn.sourceEvidence)
         let editTarget = MeetingTranscriptEditTarget(turn: turn)
         let displayedText = transcriptText(editTarget)
+        let timecode = MeetingDisplayFormat.timecode(turn.startTime)
+        let milliseconds = Int((turn.startTime * 1_000).rounded())
 
         return HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(MeetingDisplayFormat.timecode(turn.startTime))
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .frame(width: 52, alignment: .leading)
+            Button {
+                onListen?(turn.startTime, turn.endTime)
+            } label: {
+                Label(timecode, systemImage: "play.circle")
+                    .font(.caption.monospacedDigit())
+            }.buttonStyle(.borderless).disabled(onListen == nil).help("回听本段原话")
             if onAssignSpeaker != nil {
                 Menu {
+                    if let onVoice {
+                        Button("标注说话人…") { onVoice(editTarget) }
+                        Divider()
+                    }
+                    if let portion, let onListen {
+                        if portion.1.count == 1, let first = portion.1.first {
+                            Button("回听疑似\(portion.0)的原句") { onListen(first.lowerBound, first.upperBound) }
+                        } else {
+                            Menu("回听疑似\(portion.0)的原句") {
+                                ForEach(portion.1, id: \.self) { range in
+                                    Button(MeetingDisplayFormat.timecode(range.lowerBound)) {
+                                        onListen(range.lowerBound, range.upperBound)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                    }
                     Text("指定这段的说话人")
-                    ForEach(speakerOptions) { option in
+                    ForEach(options) { option in
                         Button(option.badge.label) {
                             _ = onAssignSpeaker?(editTarget, option.speakerID, false)
                         }
@@ -484,20 +567,32 @@ struct TranscriptView: View {
                     if turn.attributionStatus == .manuallyAssigned {
                         Button("恢复自动标注") { _ = onAssignSpeaker?(editTarget, nil, false) }
                     }
-                    if let speakerID = turn.speakerID, let speakerBadge {
+                    if let speakerID = turn.speakerID, let speakerBadge = baseBadge,
+                       turn.attributionStatus != .overlapping, turn.attributionStatus != .uncertain,
+                       turn.attributionStatus != .inferred {
                         Divider()
                         Button("重命名此说话人…") {
                             beginEditing(speakerID: speakerID, badge: speakerBadge)
                         }
                     }
+                    if let onRetryClip {
+                        Divider()
+                        Button("本段重新转写…") { onRetryClip(editTarget) }
+                            .disabled(turn.endTime - turn.startTime > 120 || turn.endTime - turn.startTime < 0.15)
+                    }
                 } label: {
-                    if let speakerBadge { speakerBadgeView(speakerBadge) }
+                    if let speakerBadge {
+                        speakerBadgeView(speakerBadge)
+                        if portion != nil && hint == nil {
+                            Image(systemName:"waveform").accessibilityLabel("有可核对的原句")
+                        }
+                    }
                     else { Text("指定说话人").font(.caption) }
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 .help(turn.attributionStatus == .inferred || turn.attributionStatus == .uncertain || turn.attributionStatus == .overlapping
-                    ? "自动估计的主要说话人；点击即可修改，人工标注始终优先。"
+                    ? "请回听后指定本段说话人。未确认的姓名不会用于总结。"
                     : "点击指定当前这段的说话人；人工标注优先于自动分离。")
                 .accessibilityIdentifier("meeting.transcripts.assignSpeaker.\(turn.id)")
             } else if let speakerBadge {
@@ -518,7 +613,7 @@ struct TranscriptView: View {
                     }
                 ),
                 accessibilityIdentifier:
-                    "meeting.transcripts.text.\(Int((turn.startTime * 1_000).rounded()))",
+                    "meeting.transcripts.text.\(milliseconds)",
                 onFlush: {
                     onFlushEdits?()
                 },
@@ -535,21 +630,21 @@ struct TranscriptView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(
-            "meeting.transcripts.turn.\(Int((turn.startTime * 1_000).rounded()))"
+            "meeting.transcripts.turn.\(milliseconds)"
         )
         .accessibilityLabel(
-            "\(MeetingDisplayFormat.timecode(turn.startTime))\(speakerBadge.map { "，\($0.label)" } ?? "")，\(displayedText)\(turn.isHighlighted ? "，书签附近" : "")"
+            "\(timecode)\(speakerBadge.map { "，\($0.label)" } ?? "")，\(displayedText)\(turn.isHighlighted ? "，书签附近" : "")"
         )
     }
 
-    private var speakerSelector: some View {
+    private func speakerSelector(_ options: [TranscriptSpeakerOption]) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             Text("说话人")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
-                    ForEach(speakerOptions) { option in
+                    ForEach(options) { option in
                         speakerButton(
                             speakerID: option.speakerID,
                             badge: option.badge,
@@ -589,7 +684,7 @@ struct TranscriptView: View {
         onBeginSpeakerEditing?()
         editingSpeaker = TranscriptSpeakerEditingTarget(
             speakerID: speakerID,
-            currentName: customSpeakerNames[speakerID] ?? badge.label,
+            currentName: customSpeakerNames[speakerID] ?? recognizedSpeakerNames[speakerID] ?? badge.label,
             hasCustomName: customSpeakerNames[speakerID] != nil
         )
     }
@@ -610,6 +705,14 @@ struct TranscriptView: View {
     private var speakerPalette: [Color] {
         [.purple, .teal, .indigo, .pink, .orange, .mint]
     }
+}
+
+/// One child per ForEach element. Resolve the row kind, draft and native
+/// editor only when LazyVStack requests that row's content.
+private struct TranscriptTimelineRow<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
 }
 
 private struct TranscriptSpeakerEditingTarget: Identifiable {

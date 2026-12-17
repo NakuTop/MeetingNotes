@@ -3,6 +3,28 @@ import XCTest
 @testable import MeetingNotes
 
 final class MeetingTrackAudioReaderTests: XCTestCase {
+    func testVoiceWindowsSkipUnrelatedFilesWhilePreservingOriginalTimestamps() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let store = MeetingFileStore(rootURL: root)
+        let writer = try SegmentedPCMWriter(meetingID: id, fileStore: store, track: .master,
+            frameLimit: 4_800, sampleRate: PCMConverter.playbackSampleRate)
+        try await writer.append(CapturedAudioFrame(timestamp: 0, sampleRate: PCMConverter.playbackSampleRate,
+            samples: Array(repeating: 0.25, count: 24_000)))
+        _ = try await writer.finish()
+        let reader: any MeetingTrackAudioReading = MeetingTrackAudioReader(sourceLoader: .init(fileStore: store))
+        let stream = try await reader.chunks(meetingID: id, track: .master,
+            intersecting: [0.12..<0.15, 0.41..<0.45])
+        var chunks: [MeetingAudioSampleChunk] = []
+        for try await part in stream { chunks.append(part) }
+        XCTAssertEqual(chunks.flatMap(\.samples).count, 3_200)
+        XCTAssertEqual(try XCTUnwrap(chunks.first?.startingAt), 0.1, accuracy: 0.00001)
+        XCTAssertTrue(chunks.contains { abs($0.startingAt - 0.4) < 0.00001 })
+        XCTAssertFalse(chunks.contains { $0.startingAt > 0.2 && $0.startingAt < 0.39 })
+    }
+
     func testChunksResampleTwoCAFSegmentsAndPreserveAbsoluteTimeline()
         async throws {
         let root = FileManager.default.temporaryDirectory
@@ -853,5 +875,49 @@ private final class ScriptedTrackPCMConverter:
 
     func resetCallCount() -> Int {
         lock.withLock { resetCalls }
+    }
+}
+
+private actor ScanHeaderCounter {
+    private var opens = 0
+    func add() { opens += 1 }
+    var count: Int { opens }
+}
+
+extension MeetingTrackAudioReaderTests {
+    func testScopedScanReusesHeadersAndRejectsChangedManifest() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let store = MeetingFileStore(rootURL: root)
+        let writer = try SegmentedPCMWriter(meetingID: id, fileStore: store, track: .master,
+            frameLimit: 4_800, sampleRate: PCMConverter.playbackSampleRate)
+        try await writer.append(CapturedAudioFrame(timestamp: 0, sampleRate: PCMConverter.playbackSampleRate,
+            samples: Array(repeating: 0.25, count: 24_000)))
+        _ = try await writer.finish()
+        let count = ScanHeaderCounter()
+        let base = MeetingTrackAudioReader(sourceLoader: .init(fileStore: store, beforeOpeningSegment: { _,_ in
+            await count.add()
+        }))
+        let scan = base.forScan()
+        for _ in 0..<8 {
+            let stream = try await scan.chunks(meetingID: id, track: .master, intersecting: [0.12..<0.15])
+            var pcm = [Float]()
+            for try await part in stream { pcm += part.samples }
+            XCTAssertEqual(pcm.count, 1600)
+        }
+        let headers = await count.count
+        XCTAssertEqual(headers, 5)
+        for _ in 0..<8 { _ = try await base.chunks(meetingID: id, track: .master, intersecting: [0.12..<0.15]) }
+        let after = await count.count
+        XCTAssertEqual(after - headers, 40)
+        var manifest = try await store.loadManifest(meetingID: id)
+        manifest.segments.removeLast()
+        try await store.saveManifest(manifest, meetingID: id)
+        do {
+            _ = try await scan.chunks(meetingID: id, track: .master, intersecting: [0.12..<0.15])
+            XCTFail("Must reject changed source")
+        } catch { XCTAssertEqual(error as? MeetingAudioSourceLoaderError, .unreadableManifest) }
     }
 }

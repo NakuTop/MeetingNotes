@@ -2,6 +2,19 @@ import XCTest
 @testable import MeetingNotes
 
 final class SpeakerAwareTranscriptFinalizerTests: XCTestCase {
+    func testCloudOnlyFallbackKeepsAnonymousRequestLocalTurnsWithoutRetranscribing() async {
+        let a = UUID(), b = UUID()
+        let finalizer = SpeakerAwareTranscriptFinalizer(reader: FakeMeetingTrackAudioReader(chunksByTrack: [:]))
+        let result = await finalizer.finalize(meetingID: UUID(), mode: .offline, diarizationRequested: true, provisional: [
+            .init(startTime: 0, endTime: 2, text: "甲", cloudSpeaker: .init(request:a, number:0)),
+            .init(startTime: 2, endTime: 4, text: "乙", cloudSpeaker: .init(request:a, number:1)),
+            .init(startTime: 4, endTime: 6, text: "未知", cloudSpeaker: .init(request:b, number:0))
+        ])
+        guard case let .degraded(rows?, _, _) = result else { return XCTFail("expected fallback turns") }
+        XCTAssertEqual(Set(rows.compactMap(\.speakerID)).count,3)
+        XCTAssertTrue(rows.allSatisfy { $0.attributionStatus == .inferred })
+    }
+
     func testOnlineSpeakerOnlyFinalizationUsesMasterAndNeverRetranscribesExistingWords() async {
         let id = UUID()
         let service = FakeSpeakerFinalizationTranscriptionService(responses: [:])

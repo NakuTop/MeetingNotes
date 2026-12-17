@@ -294,3 +294,26 @@ final class AppSettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.frequentSpeakerNames, ["张三", "李四"])
     }
 }
+
+extension AppSettingsStoreTests {
+    func testCodexModelAndEffortPersistTogetherIndependentlyOfProvider() throws {
+        let suiteName = "MeetingNotesTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppSettingsStore(defaults: defaults)
+        XCTAssertEqual(store.codexDocumentSelection, .automatic)
+        store.codexDocuments = true
+        store.deepSeekModel = "deepseek-flash"
+        let choice = CodexSelection(modelID: "example-1.2", effort: "high")
+        store.codexDocumentSelection = choice
+        store.codexDocuments = false
+        let loaded = AppSettingsStore(defaults: defaults)
+        XCTAssertFalse(loaded.codexDocuments)
+        XCTAssertEqual(loaded.codexDocumentSelection, choice)
+        XCTAssertEqual(loaded.deepSeekModel, "deepseek-flash")
+        loaded.codexDocumentSelection = CodexSelection(modelID: "example-2")
+        XCTAssertEqual(store.codexDocumentSelection.effort, "")
+        defaults.set("--bad", forKey: CodexSelection.preferenceKey)
+        XCTAssertEqual(loaded.codexDocumentSelection, .automatic)
+    }
+}

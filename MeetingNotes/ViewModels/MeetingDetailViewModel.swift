@@ -218,12 +218,16 @@ final class MeetingDetailViewModel {
     private let fileStore: MeetingFileStore?
     private let voiceprintLibrary: LocalVoiceprintLibrary?
     private let voiceprintReader: VoiceprintClipReader?
+    private let localASR: (any TranscriptionModelControlling)?
     @ObservationIgnored
     private let timelineProjectionCache = MeetingTimelineProjectionCache()
     @ObservationIgnored
     private var canonicalProjection: (key: MeetingTranscriptProjectionKey, entries: [CanonicalTranscriptEntry])?
-    @ObservationIgnored
     private(set) var canonicalProjectionBuildCount = 0
+    @ObservationIgnored private var liveRawEntries: [CanonicalTranscriptEntry]?
+    @ObservationIgnored private(set) var liveProjectionAppendCount = 0
+    private(set) var rosterVersion = 0
+    @ObservationIgnored private var rosterNames = [String:String]()
     @ObservationIgnored
     private var lastLoadedMeetingSignature: MeetingDetailLoadedSignature?
     @ObservationIgnored
@@ -259,6 +263,28 @@ final class MeetingDetailViewModel {
     private(set) var notionSyncErrorMessage: String?
     private(set) var timelineErrorMessage: String?
     var selectedDocumentKind: MeetingDocumentKind = .summary
+    private(set) var generationProgress: String?
+    private(set) var documentRecoveryFailed = false
+    @ObservationIgnored private var generationTask: Task<Void, Never>?
+    private var hasUsableTranscript = false
+
+    func startDocumentGeneration(replacingManualEdits: Bool = false, automatic: Bool = false) {
+        guard generationTask == nil, documentOperation == .idle else { return }
+        if automatic {
+            guard settingsStore.automaticSummary, let meeting, meeting.endedAt != nil, meeting.state == .ready,
+                  meeting.summary == nil, !hasPendingEdits else { return }
+            selectedDocumentKind = .summary
+        }
+        generationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.generationTask = nil }
+            if !Task.isCancelled { await self.generateSelectedDocument(replacingManualEdits: replacingManualEdits) }
+        }
+    }
+
+    func cancelGeneration() { generationTask?.cancel() }
+    func waitForGeneration() async { await generationTask?.value }
+
     private(set) var documentOperation: MeetingDocumentOperation = .idle
     private var summaryDocumentErrorMessage: String?
     private var detailedMinutesDocumentErrorMessage: String?
@@ -292,7 +318,8 @@ final class MeetingDetailViewModel {
         exactReplacement: MeetingExactReplacement? = nil,
         fileStore: MeetingFileStore? = nil,
         voiceprintLibrary: LocalVoiceprintLibrary? = nil,
-        voiceprintReader: VoiceprintClipReader? = nil
+        voiceprintReader: VoiceprintClipReader? = nil,
+        localASR: (any TranscriptionModelControlling)? = nil
     ) {
         self.meetingID = meetingID
         self.repository = repository
@@ -308,6 +335,7 @@ final class MeetingDetailViewModel {
         self.fileStore = fileStore
         self.voiceprintLibrary = voiceprintLibrary
         self.voiceprintReader = voiceprintReader
+        self.localASR = localASR
         meeting = try? repository.meeting(id: meetingID)
         lastLoadedMeetingSignature = meeting.map(
             MeetingDetailLoadedSignature.init
@@ -337,6 +365,14 @@ final class MeetingDetailViewModel {
     var timelineProjectionBuildCount: Int {
         timelineProjectionCache.fullRebuildCount
             + timelineProjectionCache.incrementalAppendCount
+    }
+
+    var canEvictFromDetailCache: Bool {
+        if case .failed = localSaveState { return false }
+        return !hasPendingEdits && !isPersistingEdits && !isPerforming && !isRenaming
+            && !isRetryingSpeakerDiarization && speakerRetryTask == nil && generationTask == nil
+            && documentOperation == .idle && preparation == nil && !isRecordingActive
+            && replacementPreview == nil && lastSpeakerBatchReceipt == nil
     }
 
     var hasPendingEdits: Bool {
@@ -401,9 +437,7 @@ final class MeetingDetailViewModel {
         let isStable = state == .ready
             || state == .summaryReady
             || state == .archived
-        return isStable
-            && !MeetingDocumentInputBuilder.inputs(for: meeting).transcripts
-                .isEmpty
+        return isStable && hasUsableTranscript
     }
 
     var selectedDocumentArchiveButtonTitle: String? {
@@ -512,33 +546,58 @@ final class MeetingDetailViewModel {
               let documentManager else { return }
         let kind = selectedDocumentKind
         documentOperation = .generating(kind)
+        let provider = settingsStore.codexDocuments ? "Codex" : "DeepSeek"
+        let display = settingsStore.codexDocuments ? "Codex · " + settingsStore.codexDocumentSelection.label : provider
+        generationProgress = display + " 正在生成…"
         setDocumentErrorMessage(nil, for: kind)
-        defer { documentOperation = .idle }
-
+        defer {
+            documentOperation = .idle
+            generationProgress = nil
+            load()
+        }
+        let progress: @Sendable (String) async -> Void = { [weak self] step in
+            await self?.showProgress(display + " · " + step)
+        }
+        let issue: @Sendable (String) async -> Void = { [weak self] message in
+            await self?.setDocumentErrorMessage(message, for: kind)
+        }
         do {
-            if replacingManualEdits {
-                try await documentManager.generate(
-                    meetingID: meetingID,
-                    kind: kind,
-                    replacingManualEdits: true
-                )
-            } else {
-                try await documentManager.generate(
-                    meetingID: meetingID,
-                    kind: kind
-                ) { [weak self] operation in
-                    self?.documentOperation = operation
-                    if case .archiving = operation {
-                        self?.load()
-                    }
+            try await DocumentRun.$progress.withValue(progress) {
+                try await DocumentRun.$issue.withValue(issue) {
+                    try Task.checkCancellation()
+                    try await self.performGeneration(documentManager, kind: kind, replacingManualEdits: replacingManualEdits)
                 }
             }
         } catch where Self.isCancellation(error) {
-            // Cancellation leaves the previous visible document intact.
+            setDocumentErrorMessage("已取消生成，已有内容保留。", for: kind)
         } catch {
-            setDocumentErrorMessage(Self.documentMessage(for: error), for: kind)
+            if documentErrorMessage(for: kind) == nil {
+                setDocumentErrorMessage(Self.documentMessage(for: error, provider: provider), for: kind)
+            }
         }
-        load()
+    }
+
+    private func showProgress(_ value: String) { generationProgress = value }
+
+    private func performGeneration(_ documentManager: any MeetingDocumentManaging, kind: MeetingDocumentKind,
+                                   replacingManualEdits: Bool) async throws {
+        if replacingManualEdits {
+            try await documentManager.generate(
+                meetingID: meetingID,
+                kind: kind,
+                replacingManualEdits: true
+            )
+        } else {
+            try await documentManager.generate(
+                meetingID: meetingID,
+                kind: kind
+            ) { [weak self] operation in
+                self?.documentOperation = operation
+                if case .archiving = operation {
+                    self?.load()
+                }
+            }
+        }
     }
 
     func archiveSelectedDocumentToNotion() async {
@@ -558,7 +617,10 @@ final class MeetingDetailViewModel {
               let documentManager else { return }
         documentOperation = .syncingNotion
         notionSyncErrorMessage = nil
-        defer { documentOperation = .idle }
+        defer {
+            documentOperation = .idle
+            load()
+        }
 
         do {
             try await documentManager.syncToNotion(
@@ -571,7 +633,6 @@ final class MeetingDetailViewModel {
         } catch {
             notionSyncErrorMessage = Self.documentMessage(for: error)
         }
-        load()
     }
 
     var speakerProcessingState: SpeakerProcessingState {
@@ -639,46 +700,457 @@ final class MeetingDetailViewModel {
         speakerNameErrorMessage = nil
     }
 
+    func retryClip(_ target: MeetingTranscriptEditTarget, language: String?) async throws -> String {
+        guard let localASR, let voiceprintReader, let meeting, meeting.endedAt != nil,
+              !meeting.state.blocksCaptureSettingsChanges else { throw VoiceprintError.staleOperation }
+        let samples = try await voiceprintReader.readClip(meetingID: meetingID, start: target.anchorStartTime,
+            end: target.anchorEndTime, track: Self.voiceTrack(for: target.source, meeting: meeting))
+        let service = try await localASR.service(mode: settingsStore.transcriptionQualityMode)
+        try Task.checkCancellation()
+        let terms = MeetingProjects.shared.terms(in: MeetingProjects.shared.project(of: meetingID)).prefix(60).map(\.preferred)
+        let result: [TranscriptDraft]
+        if let whisper = service as? WhisperKitTranscriptionService {
+            result = try await whisper.transcribe(samples: samples, startingAt: target.anchorStartTime,
+                                                  terms: terms, language: language)
+        } else {
+            result = try await service.transcribe(samples: samples, startingAt: target.anchorStartTime)
+        }
+        return result.map(\.text).joined(separator: " ")
+    }
+
+    func useRetry(_ result: String, target: MeetingTranscriptEditTarget, revision: Int) async -> Bool {
+        guard let meeting, meeting.contentRevision == revision, !hasPendingEdits,
+              !meeting.state.blocksCaptureSettingsChanges, !result.isEmpty,
+              let turn = TranscriptDisplayPolicy.turns(from: MeetingDetailTranscriptProjection.entries(for: meeting),
+                bookmarks: meeting.bookmarks).first(where: { $0.transcriptIDs == target.transcriptIDs }),
+              MeetingTranscriptEditTarget(turn: turn) == target else { return false }
+        updateTranscriptDraft(result, for: target)
+        await flushEdits()
+        return !hasPendingEdits
+    }
+
     var supportsVoiceprints: Bool { voiceprintLibrary != nil && voiceprintReader != nil }
 
-    func voiceprintPanel(for target: MeetingTranscriptEditTarget? = nil) -> VoiceprintPanelModel? {
+    func voiceprintPanel(for target: MeetingTranscriptEditTarget? = nil, group: VoiceGroup? = nil) -> VoiceprintPanelModel? {
         guard let voiceprintLibrary, let voiceprintReader else { return nil }
         var selection: VoiceprintSelection?
+        let revision = meeting?.contentRevision
+        var speaker: String?
+        var canNameGroup = false
         if let target, let meeting, meeting.endedAt != nil, !meeting.state.blocksCaptureSettingsChanges {
             let ids = Set(target.transcriptIDs)
             let rows = meeting.transcripts.filter { ids.contains($0.id) }
             if !ids.isEmpty, rows.count == ids.count, rows.allSatisfy(\.isFinal) {
-                let clean = rows.allSatisfy {
+                let oneSource = Set(rows.map(\.source)).count == 1
+                let clean = oneSource && rows.allSatisfy {
                     $0.attributionStatus != .overlapping &&
                     $0.automaticSpeakerStatusRawValue != SpeakerAttributionStatus.overlapping.rawValue &&
                     $0.sourceEvidence != .possibleEcho
                 }
                 let speakers = Set(rows.compactMap(\.speakerID))
+                if speakers.count == 1, rows.allSatisfy({ $0.speakerID != nil }) {
+                    speaker = speakers.first
+                    canNameGroup = rows.allSatisfy {
+                        $0.attributionStatus == .attributed || $0.attributionStatus == .manuallyAssigned
+                    }
+                }
                 selection = .init(meetingID: meetingID,
-                    start: rows.map(\.startTime).min()!, end: rows.map(\.endTime).max()!,
-                    canEnroll: clean && speakers.count == 1 && rows.allSatisfy {
+                    start: max(target.anchorStartTime, rows.map(\.startTime).min()!),
+                    end: min(target.anchorEndTime, rows.map(\.endTime).max()!),
+                    canEnroll: !meeting.audioRemoved && clean && speakers.count == 1 && rows.allSatisfy {
                         $0.speakerID != nil && ($0.attributionStatus == .attributed || $0.attributionStatus == .manuallyAssigned)
-                    }, canMatch: clean)
+                    }, canMatch: clean && !meeting.audioRemoved, canListen: !meeting.audioRemoved, track: Self.voiceTrack(for: target.source, meeting: meeting))
             }
         }
-        return VoiceprintPanelModel(library: voiceprintLibrary, reader: voiceprintReader,
-            settings: settingsStore, selection: selection) { [weak self] name in
-                guard let self, let target else { return false }
+        let panel = VoiceprintPanelModel(library: voiceprintLibrary, reader: voiceprintReader,
+            settings: settingsStore, repository: repository, selection: selection) { [weak self] name in
+                guard let self, let target, let revision, let current = try? self.repository.meeting(id: self.meetingID),
+                      current.contentRevision == revision, !self.hasPendingEdits,
+                      !current.state.blocksCaptureSettingsChanges else { return false }
                 return self.confirmVoiceprintName(name, for: target)
             }
+        guard let meeting, let target, let selection, let speaker, let revision else { return panel }
+        let members = MeetingSpeakerIdentities(meeting: meeting).members(of: speaker)
+        let fromRoster = group.map { group in
+            members.contains(group.id) && (MeetingTranscriptEditTarget(turn: group.first) == target ||
+                group.windows.contains { MeetingTranscriptEditTarget(turn: $0) == target })
+        } ?? false
+        let existing = meeting.speakerDisplayNames[speaker]
+        panel.originalName = existing
+        panel.enrollmentName = existing ?? ""
+        let count = meeting.transcripts.lazy.filter { $0.isFinal && $0.speakerID.map(members.contains) == true }.count
+        if fromRoster || (canNameGroup && count > target.transcriptIDs.count) {
+            panel.groupSize = count
+            panel.groupLabel = existing ?? TranscriptSpeakerLabelPolicy.label(speakerID: speaker,
+                source: target.source) ?? "此说话人"
+            panel.applyNameToGroup = fromRoster
+            if fromRoster, existing == nil { panel.priorLabel = group?.priorLabel }
+            panel.nameGroup = { [weak self] name in
+                guard let self, let current = try? self.repository.meeting(id: selection.meetingID),
+                      current.contentRevision == revision, current.speakerDisplayNames[speaker] == existing,
+                      !self.hasPendingEdits, !current.state.blocksCaptureSettingsChanges,
+                      current.transcripts.contains(where: { $0.speakerID == speaker && $0.isFinal }) else { return false }
+                return self.renameSpeaker(speaker, to: name)
+            }
+        }
+        return panel
+    }
+
+    var voiceEnabled: Bool { settingsStore.localVoiceprintsEnabled }
+
+    @ObservationIgnored private var voiceInputCache: (version: Int, unsafe: Set<UUID>, labels: [String:String])?
+    @ObservationIgnored private var voiceGroupCache: (version: Int, groups: [VoiceGroup])?
+    @ObservationIgnored private var voiceMatchCache: (version: Int, library: UUID, candidates: [FamiliarVoice])?
+
+    private func voiceInputs(_ meeting: MeetingRecord) -> (unsafe: Set<UUID>, labels: [String:String]) {
+        if let cached = voiceInputCache, cached.version == canonicalProjectionBuildCount {
+            return (cached.unsafe, cached.labels)
+        }
+        let unsafe = Set(meeting.transcripts.compactMap { row -> UUID? in
+            guard row.isFinal, row.speakerID != nil, row.sourceEvidence != .possibleEcho,
+                  row.attributionStatus == .attributed || row.attributionStatus == .manuallyAssigned,
+                  row.automaticSpeakerStatusRawValue != SpeakerAttributionStatus.overlapping.rawValue else { return row.id }
+            return nil
+        })
+        let labels = VoiceEnvironment.partialNames(meeting)
+        voiceInputCache = (canonicalProjectionBuildCount, unsafe, labels)
+        return (unsafe, labels)
+    }
+
+    func voiceGroups(extended: Bool = false) -> [VoiceGroup] {
+        guard let meeting, let canonicalProjection else { return [] }
+        if !extended, let cached = voiceGroupCache, cached.version == canonicalProjectionBuildCount { return cached.groups }
+        let (unsafe, evidence) = voiceInputs(meeting)
+        var groups = VoiceGroup.make(canonicalProjection.entries, excluding: unsafe, preserveAll: extended,
+                                     names: meeting.speakerDisplayNames)
+        for i in groups.indices { groups[i].priorLabel = evidence[groups[i].id] }
+        if !extended { voiceGroupCache = (canonicalProjectionBuildCount, groups) }
+        return groups
+    }
+
+    // Preparation belongs to the meeting, so navigation and automatic summary
+    // cannot cancel it. Keep transient results outside transcript and enrollment.
+    @ObservationIgnored private var preparation: Task<Void, Never>?
+    @ObservationIgnored private var preparationID = UUID()
+    @ObservationIgnored private var preparingVersion: Int?
+    private(set) var preparingVoices = false
+    private(set) var voiceNotice: String?
+    private(set) var voiceProfileNames: [String] = []
+    private(set) var skippedVoices: Set<String> = []
+    private(set) var preparedRevision: UUID?
+    // A preview and a completed pass use the same library revision.
+    private(set) var voiceResultsID = UUID()
+    private var preparedVersion: Int?
+    private var detectedVoices: [String: PreparedVoice] = [:]
+
+    var preparedVoices: [String: PreparedVoice] {
+        guard voiceEnabled, preparedVersion == rosterVersion,
+              meeting?.audioRemoved == false else { return [:] }
+        if skippedVoices.isEmpty { return detectedVoices }
+        return detectedVoices.filter { !skippedVoices.contains($0.key) }
+    }
+
+    var recognizedNames: [String:String] {
+        preparedVoices.compactMapValues { $0.automatic ? $0.suggestion.name : nil }
+    }
+
+    var locatedVoices: [String:PreparedVoice] {
+        preparedVoices.filter { $0.value.groupOnly && !$0.value.replay.isEmpty }
+    }
+
+    func cancelVoicePreparation() {
+        preparationID = UUID()
+        preparation?.cancel()
+        preparation = nil
+        preparingVoices = false
+        preparingVersion = nil
+        clearVoiceResults()
+    }
+
+    private func clearVoiceResults() {
+        preparedRevision = nil
+        preparedVersion = nil
+        detectedVoices = [:]
+        voiceProfileNames = []
+        voiceNotice = nil
+        voiceResultsID = UUID()
+    }
+
+    func waitForVoicePreparation() async { await preparation?.value }
+
+    func prepareMeetingVoices(force: Bool = false) {
+        guard let meeting, meeting.endedAt != nil, !meeting.state.blocksCaptureSettingsChanges,
+              !meeting.audioRemoved else { cancelVoicePreparation(); return }
+        let hidden = settingsStore.skippedSpeakerKeys()
+        let nextSkipped: Set<String> = hidden.isEmpty ? [] : Set(voiceGroups().filter {
+            hidden.contains($0.skipKey(meeting: meetingID))
+        }.map(\.id))
+        if nextSkipped != skippedVoices { skippedVoices = nextSkipped }
+        guard let library = voiceprintLibrary, let reader = voiceprintReader, voiceEnabled else {
+            cancelVoicePreparation()
+            return
+        }
+        let version = rosterVersion
+        if !force && preparingVersion == version { return }
+        if force || preparedVersion != version { cancelVoicePreparation() }
+        let stamp = UUID()
+        preparationID = stamp
+        preparingVersion = version
+        preparingVoices = preparedVersion != version
+        preparation = Task(priority: .utility) { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer {
+                if preparationID == stamp {
+                    preparingVersion = nil
+                    preparingVoices = false
+                    preparation = nil
+                }
+            }
+            do {
+                let token = await library.currentRevision()
+                try Task.checkCancellation()
+                if preparedVersion == version, preparedRevision == token, voiceNotice == nil { return }
+                preparingVoices = true
+                if preparedVersion != nil || preparedRevision != nil { clearVoiceResults() }
+                let known = try await library.summaries()
+                try Task.checkCancellation()
+                guard stamp == preparationID, version == rosterVersion,
+                      voiceEnabled else { return }
+                let groups = known.isEmpty ? [] : voiceGroups(extended: true)
+                let skipped = skippedVoices
+                voiceProfileNames = AppSettingsStore.normalizedSpeakerNames(known.map(\.name))
+                let names = meeting.speakerDisplayNames
+                let eligible = groups.filter {
+                    names[$0.id] == nil && $0.priorLabel == nil && !skipped.contains($0.id)
+                }
+                let tracks = Dictionary(grouping: eligible.flatMap(\.groupingWindows)) {
+                    Self.voiceTrack(for: $0.source, meeting: meeting)
+                }
+                let timeline = ContinuousVoiceScan.regions(entries: canonicalProjection?.entries ?? [],
+                    excluding: voiceInputs(meeting).unsafe, groups: eligible) {
+                    Self.voiceTrack(for: $0, meeting: meeting)
+                }
+                let analysis = try await reader.prepareRoster(meetingID: meetingID, groups: eligible,
+                    tracks: tracks, library: library, timeline: timeline, preview: { [weak self] matches in
+                        await self?.publishVoiceResults(matches, eligible: eligible, known: known,
+                            token: token, version: version, stamp: stamp)
+                    })
+                await publishVoiceResults(analysis.matches, eligible: eligible, known: known,
+                    token: token, version: version, stamp: stamp, partial: analysis.partial)
+            } catch {
+                guard !Task.isCancelled, stamp == preparationID else { return }
+                clearVoiceResults()
+                if voiceEnabled { voiceNotice = "声纹比对未完成，可手动标注或重新识别。" }
+            }
+        }
+    }
+
+    private func publishVoiceResults(_ matches: [String:PreparedVoice], eligible: [VoiceGroup],
+                                     known: [VoiceprintProfileSummary], token: UUID, version: Int,
+                                     stamp: UUID, partial: Bool = false) async {
+        let current = await voiceprintLibrary?.currentRevision()
+        guard !Task.isCancelled, stamp == preparationID, preparingVersion == version else { return }
+        guard version == rosterVersion, current == token, voiceEnabled,
+              let meeting, !meeting.audioRemoved, meeting.endedAt != nil,
+              !meeting.state.blocksCaptureSettingsChanges,
+              canonicalProjection?.key.contentRevision == meeting.contentRevision else {
+            clearVoiceResults()
+            return
+        }
+        var results = [String: PreparedVoice]()
+        let references = Dictionary(grouping: known) { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+        for group in eligible where !skippedVoices.contains(group.id) {
+            guard let match = matches[group.id], match.suggestion.revision == token else { continue }
+            let key = match.suggestion.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let profiles = references[key] else { continue }
+            let rejected = group.groupingWindows.contains { clip in
+                profiles.contains { profile in
+                    settingsStore.hasRejectedVoice(ProjectHash.key(meetingID.uuidString, group.id,
+                        profile.id.uuidString, clip.id.uuidString))
+                }
+            }
+            let rejectedSegment = match.replay.keys.contains { id in
+                profiles.contains { profile in
+                    settingsStore.hasRejectedVoice(ProjectHash.key(meetingID.uuidString, group.id,
+                        profile.id.uuidString, id.uuidString))
+                }
+            }
+            if !rejected && !rejectedSegment { results[group.id] = match }
+        }
+        detectedVoices = results
+        preparedRevision = token
+        preparedVersion = version
+        voiceNotice = partial ? "部分音轨未完成识别，仍可手动标注。" : nil
+        voiceResultsID = UUID()
+    }
+
+    func saveVoiceRoster(names: [String:String], skipped: Set<String>, revision: Int,
+                         libraryRevision: UUID?, expectedRoster: Int? = nil,
+                         expectedResults: UUID? = nil) async throws {
+        await flushEdits()
+        try Task.checkCancellation()
+        if let libraryRevision {
+            guard let library = voiceprintLibrary, await library.currentRevision() == libraryRevision,
+                  voiceEnabled else { throw VoiceprintError.staleOperation }
+        }
+        guard !hasPendingEdits, !isDocumentOperationInProgress, !isRetryingSpeakerDiarization else {
+            throw VoiceprintError.staleOperation
+        }
+        load()
+        let groups = voiceGroups()
+        guard let meeting, !meeting.audioRemoved,
+              expectedResults.map({ $0 == voiceResultsID && !preparingVoices && preparedRevision == libraryRevision }) ?? true,
+              expectedRoster.map({ $0 == rosterVersion }) ?? (meeting.contentRevision == revision),
+              skipped.isDisjoint(with: names.keys),
+              skipped.union(names.keys).isSubset(of: Set(groups.map(\.id))),
+              skipped.isDisjoint(with: meeting.speakerDisplayNames.keys) else { throw VoiceprintError.staleOperation }
+        try Task.checkCancellation()
+        try repository.confirmSpeakerNames(meetingID: meetingID, expectedRevision: meeting.contentRevision, names: names)
+        let keys = groups.filter { skipped.contains($0.id) }.map { $0.skipKey(meeting: meetingID) }
+        settingsStore.markSpeakersSkipped(keys, skipped: true)
+        skippedVoices.formUnion(skipped)
+        for name in Set(names.values).sorted() { settingsStore.rememberSpeakerName(name) }
+        load()
+        prepareMeetingVoices()
+    }
+
+    func restoreSkippedVoices() {
+        settingsStore.markSpeakersSkipped(voiceGroups().map { $0.skipKey(meeting: meetingID) }, skipped: false)
+        skippedVoices = []
+        prepareMeetingVoices(force: true)
+    }
+
+    func learningModel() -> VoiceLearningModel? {
+        guard let voiceprintLibrary, let voiceprintReader, voiceEnabled else { return nil }
+        return VoiceLearningModel(repository: repository,library: voiceprintLibrary,reader: voiceprintReader,
+                                  settings: settingsStore,preferred: meetingID)
+    }
+
+    private var voicePromptKey: String { ProjectHash.key("voice-prompt",meetingID.uuidString) }
+
+    func deferVoicePrompt() {
+        settingsStore.deferVoiceQuestion(voicePromptKey,until: Date().addingTimeInterval(86_400))
+    }
+
+    func canAskAbout(_ group: VoiceGroup, profiles: [VoiceprintProfileSummary] = []) -> Bool {
+        guard group.priorLabel == nil, speakerDisplayNames[group.id] == nil,
+              !settingsStore.skippedSpeakerKeys().contains(group.skipKey(meeting: meetingID)) else { return false }
+        guard !settingsStore.questionHidden(voicePromptKey) else { return false }
+        let meetingKey = ProjectHash.key("voice-source",meetingID.uuidString)
+        let key = ProjectHash.key("voice-ask-group",meetingKey,group.id)
+        guard !settingsStore.questionHidden(key), let meeting else { return false }
+        let pending = VoiceLearning.plan(groups: [group], meeting: meetingID, online: meeting.mode == .online,
+                                         names: [:], profiles: profiles)
+        return pending.contains { !settingsStore.hasRejectedVoice($0.key) }
+    }
+
+    func voiceProfiles() async throws -> [VoiceprintProfileSummary] {
+        guard voiceEnabled, let voiceprintLibrary else { return [] }
+        return try await voiceprintLibrary.summaries()
+    }
+
+    func voiceProfileCount() async throws -> Int {
+        guard voiceEnabled, let voiceprintLibrary else { return 0 }
+        return try await voiceprintLibrary.summaries().count
+    }
+
+    func rejectVoice(_ match: FamiliarVoice) {
+        settingsStore.rejectVoice(match.rejectionKey(meeting: meetingID))
+        detectedVoices[match.id] = nil
+        voiceResultsID = UUID()
+    }
+
+    private func allowed(_ voice: FamiliarVoice) -> Bool {
+        !settingsStore.hasRejectedVoice(voice.rejectionKey(meeting: meetingID))
+    }
+
+    func familiarVoices(extended: Bool = false) async throws -> [FamiliarVoice] {
+        guard let library = voiceprintLibrary, let reader = voiceprintReader, let meeting, meeting.endedAt != nil,
+              !meeting.state.blocksCaptureSettingsChanges, voiceEnabled else { throw VoiceprintError.disabled }
+        guard !(try await library.summaries()).isEmpty else { return [] }
+        let libraryRevision = await library.currentRevision()
+        let revision = meeting.contentRevision
+        let version = canonicalProjectionBuildCount
+        let names = meeting.speakerDisplayNames
+        if !extended, let cached = voiceMatchCache, cached.version == version, cached.library == libraryRevision {
+            return cached.candidates.filter { names[$0.id] == nil && !skippedVoices.contains($0.id) && allowed($0) }
+        }
+        let selected = voiceGroups(extended: extended).filter {
+            names[$0.id] == nil && $0.priorLabel == nil && !skippedVoices.contains($0.id)
+        }
+            .flatMap { extended ? $0.reviewWindows : $0.automatic }
+        let tracks = Dictionary(grouping: selected) { Self.voiceTrack(for: $0.source, meeting: meeting) }
+        var suggestions: [UUID: VoiceprintSuggestion] = [:]
+        for (track, windows) in tracks {
+            try Task.checkCancellation()
+            let values = try await reader.scan(meetingID: meetingID, track: track, turns: windows, library: library, extended: extended)
+            suggestions.merge(values) { current, _ in current }
+        }
+        var result: [FamiliarVoice] = []
+        for group in Dictionary(grouping: selected, by: { $0.speakerID ?? "" }).values {
+            let votes = group.compactMap { turn in suggestions[turn.id].map { (turn, $0) } }
+            if var candidate = FamiliarVoice.decide(votes, expected: group.count) {
+                candidate.meetingRevision = revision
+                candidate.extended = extended
+                result.append(candidate)
+            }
+        }
+        try Task.checkCancellation()
+        guard version == canonicalProjectionBuildCount, revision == meeting.contentRevision,
+              libraryRevision == (await library.currentRevision()), voiceEnabled else { throw VoiceprintError.staleOperation }
+        result.sort { $0.speakerID < $1.speakerID }
+        if !extended { voiceMatchCache = (version, libraryRevision, result) }
+        return result.filter { allowed($0) }
+    }
+
+    func acceptVoice(_ candidate: FamiliarVoice, wholeGroup: Bool = false, confirmed: Set<UUID> = []) async -> Bool {
+        guard let voiceprintLibrary, let name = try? await voiceprintLibrary.confirmedName(for: candidate.suggestion),
+              !Task.isCancelled, !hasPendingEdits, voiceEnabled, allowed(candidate),
+              let meeting = try? repository.meeting(id: meetingID), !meeting.state.blocksCaptureSettingsChanges,
+              meeting.contentRevision == candidate.meetingRevision,
+              meeting.speakerDisplayNames[candidate.speakerID] == nil else { return false }
+        guard !wholeGroup || candidate.supportedIDs.isEmpty else { return false }
+        let ids = candidate.selected(confirmed).flatMap(\.transcriptIDs)
+        let members = Set(ids)
+        let rows = meeting.transcripts.filter { members.contains($0.id) }
+        guard !rows.isEmpty, rows.count == ids.count, rows.allSatisfy({
+            $0.isFinal && $0.speakerID == candidate.speakerID && $0.attributionStatus != .manuallyAssigned &&
+            $0.attributionStatus != .overlapping && $0.sourceEvidence != .possibleEcho
+        }) else { return false }
+        guard let group = voiceGroups(extended: candidate.extended).first(where: { $0.id == candidate.speakerID }) else { return false }
+        let windows = candidate.extended ? group.reviewWindows : group.automatic
+        guard candidate.matches.allSatisfy(windows.contains) else { return false }
+        if wholeGroup { return renameSpeaker(candidate.speakerID, to: name) }
+        return saveVoiceName(name, ids: ids)
+    }
+
+    static func voiceTrack(for source: TranscriptAudioSource, meeting: MeetingRecord) -> AudioTrack {
+        guard meeting.mode == .online else { return .master }
+        switch source {
+        case .microphone: return .microphone
+        case .system: return .system
+        default: return .master
+        }
     }
 
     // Only this explicit confirmation path applies an identity suggestion.
-    // Reuse a name only if unambiguous, without renaming an unrelated speaker.
     private func confirmVoiceprintName(_ name: String, for target: MeetingTranscriptEditTarget) -> Bool {
+        saveVoiceName(name, ids: target.transcriptIDs)
+    }
+
+    private func saveVoiceName(_ name: String, ids: [UUID]) -> Bool {
         do {
             let meeting = try repository.meeting(id: meetingID)
-            let matches = meeting.speakerNames.filter { record in
-                record.displayName == name && meeting.transcripts.contains { $0.speakerID == record.speakerID }
-            }
-            let existingID = matches.count == 1 ? matches.first?.speakerID : nil
-            try repository.assignSpeaker(meetingID: meetingID, transcriptIDs: target.transcriptIDs,
-                speakerID: existingID, createNew: existingID == nil, displayName: name)
+            let people = MeetingSpeakerIdentities(meeting: meeting)
+            let selected = Set(ids)
+            let rows = meeting.transcripts.filter { selected.contains($0.id) }
+            let existingID = people.id(forName: name)
+            if let existingID, !ids.isEmpty, rows.count == ids.count, rows.allSatisfy({
+                $0.isFinal && $0.speakerID.map(people.representative) == existingID &&
+                    ($0.attributionStatus == .attributed || $0.attributionStatus == .manuallyAssigned)
+            }) { return true }
+            try repository.assignSpeaker(meetingID: meetingID, transcriptIDs: ids,
+                speakerID: existingID, createNew: existingID == nil, displayName: existingID == nil ? name : nil)
             load()
             return true
         } catch {
@@ -1290,7 +1762,7 @@ final class MeetingDetailViewModel {
     }
 
     var shouldShowSpeakerDiarizationRetryAction: Bool {
-        guard speakerDiarizationRetryer != nil,
+        guard speakerDiarizationRetryer != nil, meeting?.audioRemoved != true,
               meeting?.state.allowsInterruptedSpeakerDiarizationRetryRecovery == true,
               !isRetryingSpeakerDiarization else {
             return false
@@ -1315,7 +1787,7 @@ final class MeetingDetailViewModel {
     }
 
     var canRecalibrateCompletedSpeakers: Bool {
-        speakerDiarizationRetryer != nil
+        speakerDiarizationRetryer != nil && meeting?.audioRemoved != true
             && meeting?.state.allowsInterruptedSpeakerDiarizationRetryRecovery == true
             && speakerProcessingState == .completed
             && !isRetryingSpeakerDiarization
@@ -1326,6 +1798,16 @@ final class MeetingDetailViewModel {
     func load() {
         do {
             let loadedMeeting = try repository.meeting(id: meetingID)
+            if documentOperation == .idle && !isPerforming {
+                do {
+                    try documentManager?.recoverInterruptedWork(for: loadedMeeting)
+                    documentRecoveryFailed = false
+                } catch {
+                    // A storage error must not hide a readable meeting or turn
+                    // the temporary "generating" label into a permanent lock.
+                    documentRecoveryFailed = true
+                }
+            }
             let loadedSignature = MeetingDetailLoadedSignature(
                 meeting: loadedMeeting
             )
@@ -1343,6 +1825,9 @@ final class MeetingDetailViewModel {
             meeting = nil
             lastLoadedMeetingSignature = nil
             canonicalProjection = nil
+            liveRawEntries = nil
+            voiceInputCache = nil
+            voiceGroupCache = nil
             timelineProjection = .empty
             errorMessage = "无法加载会议详情。"
         }
@@ -1439,6 +1924,7 @@ final class MeetingDetailViewModel {
               let speakerDiarizationRetryer else {
             return
         }
+        cancelVoicePreparation()
         isRetryingSpeakerDiarization = true
         speakerDiarizationRetryErrorMessage = nil
         dismissedSpeakerProcessingWarningKey = nil
@@ -1459,6 +1945,7 @@ final class MeetingDetailViewModel {
                 "说话人分离重试失败，原有转录已保留。"
         }
         load()
+        prepareMeetingVoices()
     }
 
     // AppContainer retains this model across navigation; the view must not
@@ -1554,12 +2041,37 @@ final class MeetingDetailViewModel {
         }
     }
 
+    private func projectedEntries(_ meeting: MeetingRecord, key: MeetingTranscriptProjectionKey) -> [CanonicalTranscriptEntry] {
+        guard meeting.endedAt == nil, key.correctionCount == 0 else {
+            liveRawEntries = nil
+            return MeetingDetailTranscriptProjection.entries(for: meeting)
+        }
+        let raw: [CanonicalTranscriptEntry]
+        if let prior = canonicalProjection?.key, let prefix = liveRawEntries,
+           prefix.count == prior.transcriptCount, prior.correctionCount == 0,
+           key.transcriptCount - prior.transcriptCount == key.contentRevision - prior.contentRevision,
+           let rows = repository.appendedRows(meetingID: meetingID, after: prior.contentRevision,
+                                              through: key.contentRevision),
+           rows.allSatisfy({ $0.startTime > (prefix.last?.startTime ?? -.infinity) }) {
+            raw = prefix + TranscriptCorrectionResolver.resolve(transcripts: rows, corrections: [])
+            liveProjectionAppendCount += 1
+        } else {
+            raw = TranscriptCorrectionResolver.resolve(transcripts: meeting.transcripts, corrections: [])
+        }
+        liveRawEntries = raw
+        // Even a late piece of evidence can change an earlier inferred ID.
+        return AutomaticSpeakerAttribution.complete(raw)
+    }
+
     private func refreshTimelineProjection() {
         // A flush can persist many fields. Publish its final (or partially
         // saved) projection once, after all successful draft removals.
         guard !isPersistingEdits else { return }
         guard let meeting else {
             canonicalProjection = nil
+            liveRawEntries = nil
+            voiceInputCache = nil
+            voiceGroupCache = nil
             if timelineProjection != .empty {
                 timelineProjection = .empty
             }
@@ -1576,7 +2088,19 @@ final class MeetingDetailViewModel {
         // resolving every correction and sorting a 3,000-row meeting on the
         // first keystroke in each field, or on an unrelated status refresh.
         if canonicalProjection?.key != key {
-            canonicalProjection = (key, MeetingDetailTranscriptProjection.entries(for: meeting))
+            let entries = projectedEntries(meeting, key: key)
+            let names = meeting.speakerDisplayNames
+            // A completed summary increments contentRevision without changing
+            // the speakers. Preserve an in-flight scan and any open form.
+            if canonicalProjection?.entries != entries || rosterNames != names {
+                rosterNames = names
+                rosterVersion += 1
+                if preparingVersion != nil || preparedVersion != nil { cancelVoicePreparation() }
+            }
+            canonicalProjection = (key, entries)
+            hasUsableTranscript = meeting.transcripts.contains {
+                $0.isFinal && TranscriptTextSanitizer.nonEmpty($0.text) != nil
+            } || (canonicalProjection?.entries.contains { $0.isManuallyEdited && !$0.text.isEmpty } == true)
             canonicalProjectionBuildCount += 1
         }
         let updated = timelineProjectionCache.snapshot(
@@ -1912,12 +2436,12 @@ final class MeetingDetailViewModel {
         }
     }
 
-    private static func documentMessage(for error: Error) -> String {
+    private static func documentMessage(for error: Error, provider: String = "所选服务") -> String {
         switch error as? MeetingDocumentsError {
         case .noFinalTranscript:
             "没有可用的最终转录，暂时无法生成。"
         case .missingDeepSeekCredential:
-            "请先在设置中保存 DeepSeek API Key。"
+            "DeepSeek 缺少 API Key。请在设置里保存密钥，或直接选择 Codex 后重新生成。"
         case .missingNotionCredential:
             "内容已保存在本机。请在设置中保存 Notion Token 后重试同步。"
         case .invalidNotionPageURL:
@@ -1925,7 +2449,7 @@ final class MeetingDetailViewModel {
         case .missingLocalDocument:
             "找不到本地内容，请重新生成。"
         case .invalidGeneratedDocument, .generationFailed:
-            "DeepSeek 生成失败，原有内容仍保存在本机，请稍后重试。"
+            "\(provider) 生成失败，原有内容仍保存在本机，请稍后重试。"
         case .archiveFailed:
             "Notion 同步失败，新内容已保存在本机，可直接重试同步。"
         case .localPersistenceFailed:

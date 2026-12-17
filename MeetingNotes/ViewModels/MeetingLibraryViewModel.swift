@@ -43,7 +43,12 @@ struct NoopMeetingDeletionPreparer: MeetingDeletionPreparing {
 
 @MainActor
 protocol MeetingRecovering: AnyObject {
+    func recoverInterruptedDocuments(using gate: MeetingOperationGate) throws -> Int
     func recoverAllInterruptedMeetings() async throws -> [UUID]
+}
+
+extension MeetingRecovering {
+    func recoverInterruptedDocuments(using gate: MeetingOperationGate) throws -> Int { 0 }
 }
 
 extension MeetingRecoveryService: MeetingRecovering {}
@@ -59,6 +64,17 @@ final class MeetingLibraryViewModel {
 
     private let repository: any MeetingLibraryRepository
     private let fileDeleter: any MeetingFileDeleting
+    let preservation: VoicePreservation?
+    var needsVoiceDecision: Bool { preservation != nil && preservation?.settings.rememberVoices == nil }
+    func decideVoiceMemory(_ enabled: Bool) {
+        guard let service = preservation else { return }
+        service.settings.rememberVoices = enabled
+        if enabled { service.settings.localVoiceprintsEnabled = true }
+        Task {
+            await service.library.setRetention(enabled)
+            if enabled { await service.library.setEnabled(true) }
+        }
+    }
     private let starter: any MeetingStarting
     private let audioImporter: (any MeetingAudioImporting)?
     private let titleUpdater: any MeetingTitleUpdating
@@ -69,17 +85,39 @@ final class MeetingLibraryViewModel {
     private let systemRequirements: any SystemRequirementChecking
     private let recordingsURL: URL
 
-    private(set) var meetings: [MeetingRecord] = []
+    // One publication keeps the ordered sidebar and the selected item in sync.
+    private struct LibraryIndex {
+        let ordered: [MeetingRecord]
+        let byID: [UUID: MeetingRecord]
+
+        init(_ meetings: [MeetingRecord]) {
+            ordered = meetings
+            byID = Dictionary(meetings.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+    private var index = LibraryIndex([])
+    var meetings: [MeetingRecord] { index.ordered }
+    func listedMeeting(id: UUID) -> MeetingRecord? { index.byID[id] }
+
     var selectedMeetingID: UUID?
     private(set) var isStarting = false
     var isChoosingImportFile = false
+    private(set) var cloudMeetingID: UUID?
+    private var retryASR: RecordingASR = .local
+    var cloudSessionActive: Bool {
+        guard let id = cloudMeetingID, let meeting = listedMeeting(id: id) else { return false }
+        return meeting.endedAt == nil && meeting.state.blocksCaptureSettingsChanges
+    }
     private(set) var importProgress: MeetingAudioImportProgress?
     private(set) var importingMeetingID: UUID?
     @ObservationIgnored private var importTask: Task<Void, Never>?
+    @ObservationIgnored var onImportCompleted: ((UUID) -> Void)?
+    @ObservationIgnored var cancelVoicePreparation: ((UUID) -> Void)?
     var isImporting: Bool { importTask != nil }
     var canRetryImportedTranscription: Bool {
-        !isStarting && !isImporting && selectedMeeting?.state == .ready
-            && selectedMeeting?.lastErrorCode?.hasPrefix("audio_import_") == true
+        guard !isStarting, !isImporting, let selectedMeeting else { return false }
+        return !selectedMeeting.audioRemoved && selectedMeeting.state == .ready
+            && selectedMeeting.lastErrorCode?.hasPrefix("audio_import_") == true
     }
     private(set) var deletingMeetingIDs: Set<UUID> = []
     private(set) var pinningMeetingIDs: Set<UUID> = []
@@ -99,6 +137,7 @@ final class MeetingLibraryViewModel {
     init(
         repository: any MeetingLibraryRepository,
         fileDeleter: any MeetingFileDeleting,
+        preservation: VoicePreservation? = nil,
         starter: any MeetingStarting,
         audioImporter: (any MeetingAudioImporting)? = nil,
         titleUpdater: any MeetingTitleUpdating,
@@ -112,6 +151,7 @@ final class MeetingLibraryViewModel {
     ) {
         self.repository = repository
         self.fileDeleter = fileDeleter
+        self.preservation = preservation
         self.starter = starter
         self.audioImporter = audioImporter
         self.titleUpdater = titleUpdater
@@ -128,15 +168,18 @@ final class MeetingLibraryViewModel {
 
     var selectedMeeting: MeetingRecord? {
         guard let selectedMeetingID else { return nil }
-        return meetings.first { $0.id == selectedMeetingID }
+        return listedMeeting(id: selectedMeetingID)
     }
 
     func load() {
-        refreshSystemRequirements()
+        // Disk capacity is checked immediately before starting/importing.
+        // A list reload only needs to publish membership or order changes.
         do {
-            meetings = try repository.meetings()
-            if let selectedMeetingID,
-               !meetings.contains(where: { $0.id == selectedMeetingID }) {
+            let latest = try repository.meetings()
+            if !index.ordered.elementsEqual(latest, by: { $0 === $1 }) {
+                index = LibraryIndex(latest)
+            }
+            if let selectedMeetingID, listedMeeting(id: selectedMeetingID) == nil {
                 self.selectedMeetingID = nil
             }
             setErrorPresentation()
@@ -153,14 +196,25 @@ final class MeetingLibraryViewModel {
             return
         }
 
+        var documentNotice: String?
+        do {
+            let count = try recovery.recoverInterruptedDocuments(using: operationGate)
+            if count > 0 {
+                documentNotice = "已恢复上次中断的文档任务状态，已有内容保留。可在会议中重新生成或同步。"
+            }
+        } catch {
+            documentNotice = "部分文档状态未能恢复，请打开对应会议重试。"
+        }
         do {
             let recoveredIDs = try await recovery
                 .recoverAllInterruptedMeetings()
             load()
             if !recoveredIDs.isEmpty {
                 setErrorPresentation(
-                    message: "已恢复上次意外中断的会议，并保留所有已写入本地的录音。"
+                    message: "已恢复上次意外中断的会议，并保留所有已写入本地的录音。" + (documentNotice ?? "")
                 )
+            } else if let documentNotice {
+                setErrorPresentation(message: documentNotice)
             }
         } catch {
             load()
@@ -234,7 +288,7 @@ final class MeetingLibraryViewModel {
         }
     }
 
-    func startMeeting(mode: MeetingMode) async {
+    func startMeeting(mode: MeetingMode, asr: RecordingASR = .local) async {
         guard !isStarting else { return }
         setErrorPresentation()
         refreshSystemRequirements()
@@ -254,16 +308,24 @@ final class MeetingLibraryViewModel {
         defer { isStarting = false }
 
         do {
-            let createdMeetingID = try await starter.start(
-                mode: mode,
-                onMeetingCreated: { [weak self] meetingID in
-                    await self?.presentCreatedMeeting(meetingID)
-                }
-            )
+            ASRStatus.shared.reset()
+            retryASR = asr
+            let createdMeetingID = try await RecordingASR.$current.withValue(asr) {
+                try await starter.start(
+                    mode: mode,
+                    onMeetingCreated: { [weak self] meetingID in
+                        await self?.presentCreatedMeeting(meetingID)
+                    }
+                )
+            }
+            cloudMeetingID = asr != .local ? createdMeetingID : nil
             load()
             selectedMeetingID = createdMeetingID
         } catch is CancellationError {
             load()
+        } catch CloudSetupError.needsConfiguration {
+            load()
+            setErrorPresentation(message: "请在设置的「阿里云在线转录」中填写工作空间和密钥。本次没有开始录音。")
         } catch {
             load()
             let message = Self.message(for: error, operation: .start)
@@ -294,8 +356,10 @@ final class MeetingLibraryViewModel {
             setErrorPresentation(message: "系统不受支持或可用磁盘空间不足 2 GB，无法安全导入录音。")
             return
         }
+        ASRStatus.shared.reset()
         beginImportTask { [weak self] in
-            _ = try await audioImporter.importRecording(from: url, onCreated: { id in
+            try await audioImporter.importRecording(from: url, onCreated: { id in
+                MeetingProjects.shared.assign(id, to: MeetingProjects.shared.active)
                 self?.importingMeetingID = id
                 self?.load()
                 self?.selectedMeetingID = id
@@ -308,10 +372,12 @@ final class MeetingLibraryViewModel {
     func retryImportedTranscription() {
         guard canRetryImportedTranscription, let id = selectedMeetingID, let audioImporter else { return }
         importingMeetingID = id
+        cancelVoicePreparation?(id)
         beginImportTask { [weak self] in
             try await audioImporter.retryTranscription(meetingID: id, onProgress: { [weak self] progress in
                 self?.importProgress = progress
             })
+            return id
         }
     }
 
@@ -323,15 +389,16 @@ final class MeetingLibraryViewModel {
         }
     }
 
-    private func beginImportTask(_ action: @escaping @MainActor () async throws -> Void) {
+    private func beginImportTask(_ action: @escaping @MainActor () async throws -> UUID) {
         isStarting = true
         setErrorPresentation()
         importTask = Task { [weak self] in
             guard let self else { return }
             defer { isStarting = false; importTask = nil; importProgress = nil; importingMeetingID = nil }
             do {
-                try await action()
+                let completedID = try await action()
                 load()
+                if !Task.isCancelled { onImportCompleted?(completedID) }
             } catch is CancellationError {
                 load()
                 setErrorPresentation(message: "已取消处理。原始文件未被修改；若录音已导入，可点击重试转录继续。")
@@ -351,10 +418,20 @@ final class MeetingLibraryViewModel {
     func retryLastStart() async {
         guard !isStarting, let mode = lastFailedStartMode else { return }
         setErrorPresentation()
-        await startMeeting(mode: mode)
+        await startMeeting(mode: mode, asr: retryASR)
+    }
+
+    enum Removal: String, CaseIterable {
+        case audioOnly = "仅删除录音"
+        case keepVoices = "删除会议，保留声纹"
+        case purge = "彻底删除"
     }
 
     func deleteMeeting(id: UUID) async {
+        await deleteMeeting(id: id, mode: .keepVoices, preview: nil)
+    }
+
+    func deleteMeeting(id: UUID, mode: Removal, preview: VoiceImpact?) async {
         guard !deletingMeetingIDs.contains(id) else { return }
         guard meetingForOperation(id: id) != nil else {
             setErrorPresentation(message: "找不到要删除的会议，请刷新后重试。")
@@ -363,7 +440,7 @@ final class MeetingLibraryViewModel {
         deletingMeetingIDs.insert(id)
         setErrorPresentation()
         defer { deletingMeetingIDs.remove(id) }
-        if selectedMeetingID == id {
+        if selectedMeetingID == id && mode != .audioOnly {
             selectedMeetingID = nil
         }
 
@@ -372,11 +449,50 @@ final class MeetingLibraryViewModel {
             defer { operationGate.release(.delete, for: id) }
             try await deletionPreparer.prepareForDeletion(id: id)
             await playbackStopper.stopAndWait(meetingID: id)
-            try await fileDeleter.deleteMeetingDirectory(for: id)
-            try repository.deleteMeeting(id: id)
-            load()
+            guard let current = meetingForOperation(id: id) else { throw VoiceprintError.staleOperation }
+            if let preview, preview.meeting != id || preview.contentRevision != current.contentRevision {
+                throw VoiceprintError.staleOperation
+            }
+            cancelVoicePreparation?(id)
+            if let files = fileDeleter as? MeetingFileStore, let repo = repository as? MeetingRepository {
+                if mode == .audioOnly && (current.audioRemoved || current.endedAt == nil ||
+                    current.state.blocksCaptureSettingsChanges) { throw VoiceprintError.staleOperation }
+                let staged = try await files.stageRemoval(of: id, audioOnly: mode == .audioOnly)
+                var purging = false
+                do {
+                    if mode == .purge {
+                        guard let preview, let preservation else { throw VoiceprintError.staleOperation }
+                        try await preservation.library.stageVoiceRemoval(meetingID: id, expecting: preview.libraryRevision)
+                        purging = true
+                    }
+                    if let preview, current.contentRevision != preview.contentRevision { throw VoiceprintError.staleOperation }
+                    if mode == .audioOnly { try repo.markAudioRemoved(id: id) }
+                    else { try repo.deleteMeeting(id: id) }
+                } catch {
+                    var restoreError: Error?
+                    if let staged {
+                        do { try await files.restoreRemoval(staged) } catch { restoreError = error }
+                    }
+                    if purging { try await preservation?.library.finishVoiceRemoval(meetingID: id, committed: false) }
+                    throw restoreError ?? error
+                }
+                if purging { try await preservation?.library.finishVoiceRemoval(meetingID: id, committed: true) }
+                if mode != .audioOnly { MeetingProjects.shared.forget(id) }
+                load()
+                if let staged { try await files.finishRemoval(staged) }
+            } else {
+                guard mode == .keepVoices else { throw VoiceprintError.staleOperation }
+                try await fileDeleter.deleteMeetingDirectory(for: id)
+                try repository.deleteMeeting(id: id)
+                MeetingProjects.shared.forget(id)
+                load()
+            }
         } catch is CancellationError {
             return
+        } catch VoiceprintError.manualDependency {
+            setErrorPresentation(message: "其他会议的原声或手动样本仍依赖本场声纹。请先在声纹库核对，或选择保留声纹。")
+        } catch VoiceprintError.staleOperation {
+            setErrorPresentation(message: "会议或声纹已变化，请重新查看删除影响。")
         } catch {
             setErrorPresentation(
                 message: Self.message(for: error, operation: .delete)
@@ -438,13 +554,14 @@ final class MeetingLibraryViewModel {
     }
 
     private func meetingForOperation(id: UUID) -> MeetingRecord? {
-        meetings.first(where: { $0.id == id })
+        listedMeeting(id: id)
             ?? (try? repository.meetings().first { $0.id == id })
     }
 
     private func presentCreatedMeeting(_ meetingID: UUID) {
+        MeetingProjects.shared.assign(meetingID, to: MeetingProjects.shared.active)
         load()
-        guard meetings.contains(where: { $0.id == meetingID }) else { return }
+        guard listedMeeting(id: meetingID) != nil else { return }
         selectedMeetingID = meetingID
     }
 
@@ -453,11 +570,12 @@ final class MeetingLibraryViewModel {
         repairPermissions: [CapturePermission] = [],
         failedStartMode: MeetingMode? = nil
     ) {
-        errorPresentation = ErrorPresentation(
+        let presentation = ErrorPresentation(
             message: message,
             repairPermissions: repairPermissions,
             failedStartMode: failedStartMode
         )
+        if presentation != errorPresentation { errorPresentation = presentation }
     }
 
     private enum Operation {

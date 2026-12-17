@@ -160,6 +160,10 @@ actor WhisperKitTranscriptionService:
         samples: [Float],
         startingAt: TimeInterval
     ) async throws -> [TranscriptDraft] {
+        try await transcribe(samples: samples, startingAt: startingAt, terms: [])
+    }
+
+    func transcribe(samples: [Float], startingAt: TimeInterval, terms: [String], language: String? = nil) async throws -> [TranscriptDraft] {
         if whisperKit == nil {
             try await prepare()
         }
@@ -167,10 +171,16 @@ actor WhisperKitTranscriptionService:
             return []
         }
 
-        let results = try await whisperKit.transcribe(
-            audioArray: samples,
-            decodeOptions: WhisperDecodingPolicy.options
-        )
+        var options = WhisperDecodingPolicy.options
+        if let language, WhisperLanguagePolicy.accepts(language: language) {
+            options.language = language
+            options.detectLanguage = false
+            options.usePrefillPrompt = true
+        }
+        if !terms.isEmpty, let tokenizer = whisperKit.tokenizer {
+            options.promptTokens = Array(tokenizer.encode(text: " " + terms.joined(separator: "、")).prefix(120))
+        }
+        let results = try await whisperKit.transcribe(audioArray: samples, decodeOptions: options)
         var drafts: [TranscriptDraft] = []
         for result in results {
             drafts.append(
@@ -192,7 +202,40 @@ actor WhisperKitTranscriptionService:
                 )
             )
         }
-        return TranscriptMerger().merge(drafts)
+        let original = TranscriptMerger().merge(drafts)
+        let repetitive = original.contains { ASRRetry.suspect($0.text) }
+        guard (original.isEmpty || repetitive), ASRRetry.voiced(samples) else { return original }
+        try Task.checkCancellation()
+        // One deterministic rescue pass. No recursive retries, no appending
+        // overlapping guesses and no mutation of saved transcript corrections.
+        options.language = language ?? results.first(where: { WhisperLanguagePolicy.accepts(language: $0.language) })?.language
+            ?? (UserDefaults.standard.string(forKey: "asr.retryLanguage") == "en" ? "en" : "zh")
+        options.usePrefillPrompt = true
+        options.detectLanguage = false
+        options.promptTokens = nil
+        var recovered: [TranscriptDraft] = []
+        do {
+            let retry = try await whisperKit.transcribe(audioArray: samples, decodeOptions: options)
+            for result in retry {
+                let segments = result.segments.filter { $0.noSpeechProb < 0.8 && $0.avgLogprob > -1.4 }
+                guard !segments.isEmpty else { continue }
+                recovered += WhisperTranscriptDraftBuilder.makeDrafts(
+                    resultLanguage: options.language ?? result.language, resultText: result.text,
+                    segments: segments.map { segment in
+                        WhisperTranscriptSegment(start: Double(segment.start), end: Double(segment.end),
+                            text: segment.text, words: (segment.words ?? []).map {
+                                .init(text: $0.word, startTime: Double($0.start), endTime: Double($0.end))
+                            })
+                    }, sampleCount: samples.count, startingAt: startingAt)
+            }
+        } catch { try Task.checkCancellation() }
+        let rescued = TranscriptMerger().merge(recovered).filter { !ASRRetry.suspect($0.text) }
+        let good = original.filter { !ASRRetry.suspect($0.text) }
+        let additions = rescued.filter { row in
+            !good.contains { $0.endTime > row.startTime && $0.startTime < row.endTime }
+        }
+        await MainActor.run { ASRStatus.shared.retried(recovered: !additions.isEmpty) }
+        return additions.isEmpty ? original : TranscriptMerger().merge(good + additions)
     }
 
     private func finishPreparation(with result: Result<Void, Error>) {

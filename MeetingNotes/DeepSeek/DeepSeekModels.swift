@@ -26,6 +26,7 @@ struct GeneratedMeetingSummary: Codable, Equatable, Sendable {
     let decisions: [String]
     let actionItems: [ActionItem]
     let bookmarkInsights: [String]
+    var citations: [MeetingCitation]? = nil
 }
 
 struct MeetingTranscriptInput: Codable, Equatable, Sendable {

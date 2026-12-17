@@ -26,7 +26,9 @@ struct TranscriptMerger: Sendable {
             }
 
             let deduplicated = result.last.map {
-                removingBoundaryOverlap(previous: $0.text, current: text)
+                if let left = $0.cloudSpeaker, let right = draft.cloudSpeaker,
+                   left.request == right.request, left != right { return text }
+                return removingBoundaryOverlap(previous: $0.text, current: text)
             } ?? text
             let cleaned = deduplicated.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else {
@@ -41,7 +43,7 @@ struct TranscriptMerger: Sendable {
                     words: TranscriptWordAlignment.retainingWords(
                         draft.words, for: cleaned, startTime: draft.startTime, endTime: draft.endTime,
                         removingPrefixFrom: text
-                    )
+                    ), cloudSpeaker: draft.cloudSpeaker
                 )
             )
         }

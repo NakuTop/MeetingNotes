@@ -6,7 +6,7 @@ private struct MeetingPlaybackPreparationKey: Hashable {
 
     init(meeting: MeetingRecord) {
         meetingID = meeting.id
-        isPlayable = meeting.endedAt != nil
+        isPlayable = meeting.endedAt != nil && !meeting.audioRemoved
     }
 }
 
@@ -37,6 +37,7 @@ private struct TranscriptDisclosureContext: Equatable {
 private struct MeetingExactReplacementRequest: Identifiable {
     let id = UUID()
     let initialSearchText: String
+    var initialReplacement = ""
 }
 
 @MainActor
@@ -53,6 +54,15 @@ enum MeetingDetailTranscriptProjection {
 
 struct MeetingDetailView: View {
     @State private var viewModel: MeetingDetailViewModel
+    @State private var voicePanel: VoiceprintPanelModel?
+    @State private var familiar = false
+    @State private var voiceLearning: VoiceLearningModel?
+    @State private var voiceRefresh = UUID()
+    @AppStorage("projects.codexDocuments") private var usesCodex = false
+    @AppStorage(CodexSelection.preferenceKey) private var codexSelection = CodexClient.model
+    @State private var reviewing = false
+    @State private var quote: QuoteRequest?
+    @State private var retryRequest: ClipRetryRequest?
     @State private var isEditingTitle = false
     @State private var titleDraft = ""
     @State private var renameTask: Task<Void, Never>?
@@ -107,10 +117,44 @@ struct MeetingDetailView: View {
         .task {
             viewModel.load()
         }
+        .onChange(of: usesCodex ? codexSelection : "DeepSeek") {
+            if !viewModel.isDocumentOperationInProgress {
+                viewModel.dismissDocumentError(for: .summary)
+                viewModel.dismissDocumentError(for: .detailedMinutes)
+            }
+        }
         .onDisappear {
             invalidateRenameTask()
             invalidateDocumentOperationTask()
             flushMeetingEdits()
+        }
+        .sheet(item: $retryRequest) { request in
+            ClipRetryView(request: request, detail: viewModel, player: audioPlayerController, changed: onMeetingChanged)
+        }
+        .sheet(item: $quote) { request in
+            MeetingQuoteView(request: request, player: audioPlayerController)
+        }
+        .sheet(item: $voicePanel, onDismiss: { audioPlayerController.stopExcerpt(); viewModel.load(); voiceRefresh = UUID(); onMeetingChanged() }) { panel in
+            VoiceprintLibraryView(model: panel) {
+                if let clip = panel.selection {
+                    audioPlayerController.playExcerpt(start: clip.start, end: min(clip.end, clip.start + 20))
+                }
+            }
+        }
+        .sheet(item: $voiceLearning, onDismiss: {
+            viewModel.load()
+            voiceRefresh = UUID()
+            onMeetingChanged()
+        }) { inbox in
+            VoiceLearningView(model: inbox)
+        }
+        .sheet(isPresented: $familiar, onDismiss: { voiceRefresh = UUID() }) {
+            FamiliarVoiceView(detail: viewModel, player: audioPlayerController, changed: onMeetingChanged)
+        }
+        .sheet(isPresented: $reviewing) {
+            MeetingSpeakerReviewView(viewModel: viewModel, canPreview: viewModel.meeting?.audioRemoved != true,
+                onPreview: { start, end in audioPlayerController.playExcerpt(start: start, end: min(end, start + 12)) },
+                onStopPreview: { audioPlayerController.stopExcerpt() }, onChanged: onMeetingChanged)
         }
         .sheet(
             item: $exactReplacementRequest,
@@ -119,6 +163,7 @@ struct MeetingDetailView: View {
             MeetingExactReplacementSheet(
                 viewModel: viewModel,
                 initialSearchText: request.initialSearchText,
+                initialReplacement: request.initialReplacement,
                 onClose: {
                     exactReplacementRequest = nil
                 }
@@ -141,6 +186,16 @@ struct MeetingDetailView: View {
     private func detailContent(_ meeting: MeetingRecord) -> some View {
         let playbackKey = MeetingPlaybackPreparationKey(meeting: meeting)
         let disclosureContext = TranscriptDisclosureContext(meeting: meeting)
+        var playback: ((Double, Double) -> Void)?
+        var retry: ((MeetingTranscriptEditTarget) -> Void)?
+        var voice: ((MeetingTranscriptEditTarget) -> Void)?
+        if playbackKey.isPlayable {
+            playback = { start, end in listen(start, end) }
+            retry = { target in
+                retryRequest = ClipRetryRequest(target: target, revision: meeting.contentRevision)
+            }
+        }
+        if meeting.endedAt != nil && viewModel.supportsVoiceprints { voice = { target in openVoice(target) } }
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 AdaptiveGlassCard {
@@ -148,6 +203,22 @@ struct MeetingDetailView: View {
                 }
                 audioSection(meeting)
                 speakerProcessingSection
+                if playbackKey.isPlayable && !meeting.state.blocksCaptureSettingsChanges && viewModel.supportsVoiceprints {
+                    VoiceRosterView(detail: viewModel, player: audioPlayerController, refresh: voiceRefresh,
+                        enroll: { group, sample, proposedName in
+                            flushMeetingEdits()
+                            voicePanel = viewModel.voiceprintPanel(for: MeetingTranscriptEditTarget(turn: sample), group: group)
+                            if let proposedName { voicePanel?.enrollmentName = proposedName }
+                        }, review: { flushMeetingEdits(); familiar = true }, ask: {
+                            flushMeetingEdits()
+                            audioPlayerController.stopExcerpt()
+                            if !viewModel.hasPendingEdits { voiceLearning = viewModel.learningModel() }
+                        }, manage: {
+                            flushMeetingEdits()
+                            audioPlayerController.stopExcerpt()
+                            if !viewModel.hasPendingEdits { voicePanel = viewModel.voiceprintPanel() }
+                        }, changed: onMeetingChanged)
+                }
                 summarySection(meeting)
 
                 GroupBox {
@@ -157,6 +228,8 @@ struct MeetingDetailView: View {
                         TranscriptView(
                             projection: viewModel.timelineProjection,
                             customSpeakerNames: meeting.speakerDisplayNames,
+                            recognizedSpeakerNames: viewModel.recognizedNames,
+                            locatedVoices: viewModel.locatedVoices,
                             frequentSpeakerNames: viewModel
                                 .frequentSpeakerNames,
                             speakerNameErrorMessage: viewModel
@@ -179,6 +252,9 @@ struct MeetingDetailView: View {
                                 if succeeded { onMeetingChanged() }
                                 return succeeded
                             },
+                            onListen: playback,
+                            onRetryClip: retry,
+                            onVoice: voice,
                             onAssignSpeaker: { target, speakerID, createNew in
                                 let succeeded = viewModel.assignSpeaker(to: target, speakerID: speakerID, createNew: createNew)
                                 if succeeded { onMeetingChanged() }
@@ -245,6 +321,9 @@ struct MeetingDetailView: View {
                     } label: {
                         Text("完整转录内容")
                             .font(.headline)
+                            .contextMenu {
+                                if meeting.endedAt != nil { transcriptActions(meeting) }
+                            }
                     }
                     .accessibilityIdentifier(
                         "meeting.transcripts.disclosure"
@@ -274,7 +353,7 @@ struct MeetingDetailView: View {
                 audioPlayerController.stop(
                     meetingID: playbackKey.meetingID
                 )
-                await viewModel.refreshWhileRecording()
+                if meeting.endedAt == nil { await viewModel.refreshWhileRecording() }
             }
         }
         .onDisappear {
@@ -322,6 +401,48 @@ struct MeetingDetailView: View {
             transcriptIsExpanded = false
         }
         transcriptPreviouslyHadSummary = context.hasSummary
+    }
+
+    private func listen(_ start: Double, _ end: Double) {
+        audioPlayerController.playExcerpt(start: start, end: end)
+    }
+
+    private func openVoice(_ target: MeetingTranscriptEditTarget) {
+        flushMeetingEdits()
+        voicePanel = viewModel.voiceprintPanel(for: target)
+    }
+
+    @ViewBuilder
+    private func transcriptActions(_ meeting: MeetingRecord) -> some View {
+        let store = MeetingProjects.shared
+        let terms = store.terms(in: store.project(of: meeting.id)).filter { !$0.heard.isEmpty }
+        Button("复核说话人…", systemImage: "person.2") {
+            flushMeetingEdits()
+            reviewing = true
+        }
+        Button("查找并替换…", systemImage: "magnifyingglass") {
+            exactReplacementRequest = .init(initialSearchText: "")
+        }
+        if !terms.isEmpty {
+            Menu("专业词纠错") {
+                ForEach(terms) { term in
+                    Button("\(term.heard) → \(term.preferred)") {
+                        exactReplacementRequest = .init(initialSearchText: term.heard, initialReplacement: term.preferred)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func quoteButton(_ text: String) -> some View {
+        if viewModel.meeting?.audioRemoved != true {
+            Button {
+                flushMeetingEdits()
+                if let meeting = viewModel.meeting { quote = QuoteRequest(text: text, meeting: meeting) }
+            } label: {
+                Image(systemName: "quote.bubble").padding(.horizontal, 5)
+            }.buttonStyle(.borderless).help("核对原话并回听").accessibilityLabel("回听原话")
+        }
     }
 
     private func header(_ meeting: MeetingRecord) -> some View {
@@ -507,7 +628,10 @@ struct MeetingDetailView: View {
 
     @ViewBuilder
     private func audioSection(_ meeting: MeetingRecord) -> some View {
-        if meeting.endedAt != nil {
+        if meeting.audioRemoved {
+            Label("录音已删除", systemImage: "waveform.slash")
+                .font(.callout).foregroundStyle(.secondary)
+        } else if meeting.endedAt != nil {
             MeetingAudioPlayerView(
                 meetingID: meeting.id,
                 controller: audioPlayerController
@@ -562,8 +686,34 @@ struct MeetingDetailView: View {
     private func summarySection(_ meeting: MeetingRecord) -> some View {
         AdaptiveGlassCard {
             VStack(alignment: .leading, spacing: 14) {
-                Text("总结与同步")
-                    .font(.headline)
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        Text("总结与同步").font(.headline).fixedSize()
+                        Spacer()
+                        DocumentProviderPicker()
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("总结与同步").font(.headline)
+                        DocumentProviderPicker()
+                    }
+                }
+                .disabled(viewModel.isDocumentOperationInProgress)
+                if viewModel.documentRecoveryFailed {
+                    HStack {
+                        Text("上次任务中断，暂时无法保存恢复状态。")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重试恢复") { viewModel.load() }
+                    }
+                }
+                if let progress = viewModel.generationProgress {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(progress).font(.callout)
+                        Spacer()
+                        Button("取消生成") { viewModel.cancelGeneration() }
+                    }
+                }
 
                 MeetingDocumentModeSlider(
                     selection: Binding(
@@ -579,7 +729,17 @@ struct MeetingDetailView: View {
 
                 selectedDocumentContent(meeting)
 
-                localSaveStatus
+                HStack(spacing: 8) {
+                    localSaveStatus
+                    let model = viewModel.selectedDocumentKind == .summary
+                        ? meeting.summary?.model : meeting.detailedMinutes?.model
+                    if let model, let selected = CodexSelection(generationModel: model) {
+                        Spacer(minLength: 0)
+                        Text("上次生成 · Codex · " + selected.label)
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
 
                 if let errorMessage = viewModel.documentErrorMessage(
                     for: viewModel.selectedDocumentKind
@@ -626,11 +786,6 @@ struct MeetingDetailView: View {
                             || isEditingTitle
                     )
                     .accessibilityIdentifier("meeting.documents.generate")
-
-                    if selectedDocumentOperationIsActive {
-                        ProgressView()
-                            .controlSize(.small)
-                    }
 
                     if let syncStatus = viewModel.notionSyncStatusTitle {
                         Text(syncStatus)
@@ -843,14 +998,7 @@ struct MeetingDetailView: View {
     private func beginGenerateSelectedDocument(
         replacingManualEdits: Bool
     ) {
-        invalidateDocumentOperationTask()
-        // The detail view owns this workflow so navigation cancellation reaches
-        // the view model and its use case instead of continuing off-screen.
-        documentOperationTask = Task { @MainActor [viewModel] in
-            await viewModel.generateSelectedDocument(
-                replacingManualEdits: replacingManualEdits
-            )
-        }
+        viewModel.startDocumentGeneration(replacingManualEdits: replacingManualEdits)
     }
 
     private func beginSyncMeetingToNotion() {
@@ -869,17 +1017,6 @@ struct MeetingDetailView: View {
         switch viewModel.selectedDocumentKind {
         case .summary: meeting.summary != nil
         case .detailedMinutes: meeting.detailedMinutes != nil
-        }
-    }
-
-    private var selectedDocumentOperationIsActive: Bool {
-        switch viewModel.documentOperation {
-        case let .generating(kind), let .archiving(kind):
-            kind == viewModel.selectedDocumentKind
-        case .syncingNotion:
-            false
-        case .idle:
-            false
         }
     }
 
@@ -952,7 +1089,7 @@ struct MeetingDetailView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) {
                     index, item in
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        Text("• ")
+                        quoteButton(item)
                         editableDocumentText(
                             field: field(index),
                             fallback: item,
@@ -980,7 +1117,7 @@ struct MeetingDetailView: View {
                 ForEach(Array(items.enumerated()), id: \.offset) {
                     index, item in
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        Text("• ")
+                        quoteButton(item.task)
                         editableDocumentText(
                             field: taskField(index),
                             fallback: item.task,

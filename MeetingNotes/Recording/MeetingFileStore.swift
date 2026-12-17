@@ -583,3 +583,62 @@ actor MeetingFileStore {
         )
     }
 }
+
+struct StagedMeetingFiles: Sendable {
+    let id: UUID
+    let folder: URL
+    let moved: [String]?
+}
+
+extension MeetingFileStore {
+    // Use a sibling on the same volume so the database save can still fail
+    // without losing audio or screenshots. Never follow a meeting symlink.
+    func stageRemoval(of id: UUID, audioOnly: Bool) throws -> StagedMeetingFiles? {
+        let dir = rootURL.appendingPathComponent(id.uuidString)
+        guard fileSystemEntryExists(at: dir) else { return nil }
+        _ = try identity(at: dir, expectedFileType: mode_t(S_IFDIR),
+                         missingError: .segmentNotFound, invalidError: .invalidRelativePath(id.uuidString))
+        let stage = rootURL.appendingPathComponent(".deleting-\(id)-\(UUID())")
+        if !audioOnly {
+            try fileManager.moveItem(at: dir, to: stage)
+            return .init(id: id, folder: stage, moved: nil)
+        }
+        let fileNames = try fileManager.contentsOfDirectory(atPath: dir.path)
+        let manifests = Set(AudioTrack.allCases.map(\.manifestFileName))
+        let audio = fileNames.filter { name in
+            name == Self.waveformFileName || manifests.contains(name) ||
+            name.range(of: #"^(microphone-|system-)?segment-[0-9]+\.caf$"#, options: .regularExpression) != nil
+        }
+        for name in audio {
+            _ = try resolveSegment(meetingID: id, fileName: name)
+        }
+        try fileManager.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var moved = [String]()
+        do {
+            for name in audio {
+                try fileManager.moveItem(at: dir.appendingPathComponent(name), to: stage.appendingPathComponent(name))
+                moved.append(name)
+            }
+        } catch {
+            try restoreRemoval(.init(id: id, folder: stage, moved: moved))
+            throw error
+        }
+        return .init(id: id, folder: stage, moved: moved)
+    }
+
+    func restoreRemoval(_ staged: StagedMeetingFiles) throws {
+        let target = rootURL.appendingPathComponent(staged.id.uuidString)
+        if let moved = staged.moved {
+            for name in moved {
+                try fileManager.moveItem(at: staged.folder.appendingPathComponent(name), to: target.appendingPathComponent(name))
+            }
+            try fileManager.removeItem(at: staged.folder)
+        } else {
+            try fileManager.moveItem(at: staged.folder, to: target)
+        }
+    }
+
+    func finishRemoval(_ staged: StagedMeetingFiles) throws {
+        try fileManager.removeItem(at: staged.folder)
+    }
+}

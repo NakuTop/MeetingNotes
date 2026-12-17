@@ -22,7 +22,7 @@ enum TranscriptCorrectionResolver {
         transcripts: [TranscriptRecord],
         corrections: [TranscriptCorrectionRecord]
     ) -> [CanonicalTranscriptEntry] {
-        let orderedTranscripts = transcripts.sorted(by: transcriptComesBefore)
+        let orderedTranscripts = orderedRows(transcripts)
         // Most live rows have no corrections. Avoid building ID/availability
         // indexes and sorting positioned entries again for this common path.
         if corrections.isEmpty { return orderedTranscripts.map(rawEntry) }
@@ -140,7 +140,8 @@ enum TranscriptCorrectionResolver {
     }
 
     private static func rawEntry(_ transcript: TranscriptRecord) -> CanonicalTranscriptEntry {
-        CanonicalTranscriptEntry(id: transcript.id, transcriptIDs: [transcript.id],
+        let id = transcript.id
+        return CanonicalTranscriptEntry(id: id, transcriptIDs: [id],
             startTime: transcript.startTime, endTime: transcript.endTime, text: transcript.text,
             speakerID: transcript.speakerID, source: transcript.source, isManuallyEdited: false,
             attributionStatus: transcript.attributionStatus, sourceEvidence: transcript.sourceEvidence,
@@ -271,6 +272,23 @@ enum TranscriptCorrectionResolver {
         let source = sources.count == 1
             ? sources.first ?? correction.source
             : correction.source
+        // Echo evidence still matters for audio enrollment. It must not erase a
+        // name explicitly assigned to every row covered by this text edit.
+        let status: SpeakerAttributionStatus?
+        if speakerID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+           matchedTranscripts.allSatisfy({ $0.attributionStatus == .manuallyAssigned }) {
+            status = .manuallyAssigned
+        } else if matchedTranscripts.contains(where: { $0.attributionStatus == .overlapping }) {
+            status = .overlapping
+        } else if speakerIDs.count > 1 || matchedTranscripts.contains(where: {
+            $0.attributionStatus == .uncertain || $0.sourceEvidence == .possibleEcho
+        }) {
+            status = .uncertain
+        } else if matchedTranscripts.contains(where: { $0.attributionStatus == .inferred }) {
+            status = .inferred
+        } else {
+            status = matchedTranscripts.first { $0.attributionStatus != .manuallyAssigned }?.attributionStatus
+        }
         return CanonicalTranscriptEntry(
             id: correction.id,
             transcriptIDs: matchedTranscripts.map(\.id),
@@ -282,8 +300,7 @@ enum TranscriptCorrectionResolver {
             speakerID: speakerID,
             source: source,
             isManuallyEdited: true,
-            attributionStatus: matchedTranscripts.contains { $0.attributionStatus == .overlapping }
-                ? .overlapping : (speakerIDs.count > 1 ? .uncertain : matchedTranscripts.first?.attributionStatus),
+            attributionStatus: status,
             sourceEvidence: Set(matchedTranscripts.map(\.sourceEvidence)).count == 1
                 ? matchedTranscripts.first?.sourceEvidence : .mixed,
             reviewHint: SpeakerReviewHint.consensus(matchedTranscripts.map(\.reviewHint))
@@ -299,27 +316,25 @@ enum TranscriptCorrectionResolver {
         max(transcriptStart, anchorStart) < min(transcriptEnd, anchorEnd)
     }
 
-    private static func transcriptComesBefore(
-        _ lhs: TranscriptRecord,
-        _ rhs: TranscriptRecord
-    ) -> Bool {
-        if lhs.startTime != rhs.startTime {
-            return lhs.startTime < rhs.startTime
+    // SwiftData access can fault and register observations. Read each start
+    // once, and consult the other ordering fields only for actual ties.
+    static func orderedRows(_ transcripts: [TranscriptRecord]) -> [TranscriptRecord] {
+        guard transcripts.count > 1 else { return transcripts }
+        let keyed = transcripts.map { (time: $0.startTime, row: $0) }
+        func precedes(_ a: (time: Double, row: TranscriptRecord),
+                      _ b: (time: Double, row: TranscriptRecord)) -> Bool {
+            if a.time != b.time { return a.time < b.time }
+            switch (a.row.sequenceIndex, b.row.sequenceIndex) {
+            case let (x?, y?) where x != y: return x < y
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: break
+            }
+            let left = a.row.endTime, right = b.row.endTime
+            if left != right { return left < right }
+            return a.row.id.uuidString < b.row.id.uuidString
         }
-        switch (lhs.sequenceIndex, rhs.sequenceIndex) {
-        case let (lhsSequence?, rhsSequence?) where lhsSequence != rhsSequence:
-            return lhsSequence < rhsSequence
-        case (_?, nil):
-            return true
-        case (nil, _?):
-            return false
-        default:
-            break
-        }
-        if lhs.endTime != rhs.endTime {
-            return lhs.endTime < rhs.endTime
-        }
-        return lhs.id.uuidString < rhs.id.uuidString
+        return keyed.sorted(by: precedes).map(\.row)
     }
 
     private static func correctionComesBefore(

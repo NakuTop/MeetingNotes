@@ -143,6 +143,11 @@ final class SummarizeAndArchiveUseCase: SummarizeAndArchiving {
         onProgress: @escaping (RecordingState) -> Void
     ) async throws {
         let meeting = try repository.meeting(id: meetingID)
+        do {
+            try documentsUseCase.recoverInterruptedWork(for: meeting)
+        } catch {
+            throw Self.legacyError(error)
+        }
         switch meeting.state {
         case .archived:
             onProgress(.archived)

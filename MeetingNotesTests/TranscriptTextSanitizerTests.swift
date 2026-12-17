@@ -3,6 +3,14 @@ import XCTest
 @testable import MeetingNotes
 
 final class TranscriptTextSanitizerTests: XCTestCase {
+    func testCleanFastPathPreservesUnicodeAndWhitespaceSemantics() {
+        for text in ["", "  ", "中文讨论 2.0", "👩🏼‍💻 hello", "A\u{00A0}B", "A\u{3000}B", "A\r\nB",
+                     "\u{2007}头  尾 \t", "e\u{0301} 张三", "  hello<abc>", "x\u{2028}y"] {
+            XCTAssertEqual(TranscriptTextSanitizer.clean(text),
+                           text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+        }
+    }
+
     func testCleansChineseTranscriptAndWhisperControlTokens() {
         XCTAssertEqual(
             TranscriptTextSanitizer.clean(

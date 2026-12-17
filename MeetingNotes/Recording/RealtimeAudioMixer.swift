@@ -39,43 +39,30 @@ actor RealtimeAudioMixer {
             }
         }
 
-        func sourceSamples(
-            for source: RealtimeAudioSource
-        ) -> [Float] {
-            let sums: [Float]
-            let counts: [Int]
-            switch source {
-            case .microphone:
-                sums = microphoneSums
-                counts = microphoneCounts
-            case .system:
-                sums = systemSums
-                counts = systemCounts
+        // The bucket has left the queue. Normalize its two owned buffers
+        // in place and compute the mix and peak in the same traversal.
+        mutating func finish() -> [Float] {
+            var mixed = [Float]()
+            mixed.reserveCapacity(microphoneSums.count)
+            var hasMicrophone = false
+            var hasSystem = false
+            var peak: Float = 0
+            for i in microphoneSums.indices {
+                let mic = microphoneCounts[i]
+                let system = systemCounts[i]
+                if mic > 0 { hasMicrophone = true }
+                if system > 0 { hasSystem = true }
+                if mic > 1 { microphoneSums[i] /= Float(mic) }
+                if system > 1 { systemSums[i] /= Float(system) }
+                let sample = microphoneSums[i] + systemSums[i]
+                mixed.append(sample)
+                if i == 0 || peak < abs(sample) { peak = abs(sample) }
             }
-            return sums.indices.map { index in
-                guard counts[index] > 0 else { return 0 }
-                return sums[index] / Float(counts[index])
+            if hasMicrophone, hasSystem, peak > RealtimeAudioMixer.maximumMixedPeak {
+                let scale = RealtimeAudioMixer.maximumMixedPeak / peak
+                for i in mixed.indices { mixed[i] *= scale }
             }
-        }
-
-        func mixedSamples(
-            microphoneSamples: [Float],
-            systemSamples: [Float]
-        ) -> [Float] {
-            let mixedSamples = zip(
-                microphoneSamples,
-                systemSamples
-            ).map(+)
-            let containsMicrophone = microphoneCounts.contains { $0 > 0 }
-            let containsSystem = systemCounts.contains { $0 > 0 }
-            guard containsMicrophone,
-                  containsSystem,
-                  let peak = mixedSamples.map(abs).max(),
-                  peak > RealtimeAudioMixer.maximumMixedPeak else {
-                return mixedSamples
-            }
-            let scale = RealtimeAudioMixer.maximumMixedPeak / peak
-            return mixedSamples.map { $0 * scale }
+            return mixed
         }
     }
 
@@ -189,7 +176,7 @@ actor RealtimeAudioMixer {
     }
 
     private func emissionWatermark() -> Int? {
-        let values = Array(latestSampleBySource.values)
+        let values = latestSampleBySource.values
         guard let maximum = values.max() else {
             return nil
         }
@@ -203,20 +190,15 @@ actor RealtimeAudioMixer {
     private func makePacket(
         windowIndex: Int
     ) -> CapturedAudioPacket? {
-        guard let bucket = buckets.removeValue(forKey: windowIndex) else {
+        guard var bucket = buckets.removeValue(forKey: windowIndex) else {
             return nil
         }
         let timestamp = Double(windowIndex * windowSampleCount) / Self.sampleRate
-        let microphoneSamples = bucket.sourceSamples(for: .microphone)
-        let systemSamples = bucket.sourceSamples(for: .system)
         let master = CapturedAudioFrame(
             timestamp: timestamp,
             sampleRate: Self.sampleRate,
             channelCount: 1,
-            samples: bucket.mixedSamples(
-                microphoneSamples: microphoneSamples,
-                systemSamples: systemSamples
-            )
+            samples: bucket.finish()
         )
         return CapturedAudioPacket(
             master: master,
@@ -225,13 +207,13 @@ actor RealtimeAudioMixer {
                     timestamp: timestamp,
                     sampleRate: Self.sampleRate,
                     channelCount: 1,
-                    samples: microphoneSamples
+                    samples: bucket.microphoneSums
                 ),
                 .system: CapturedAudioFrame(
                     timestamp: timestamp,
                     sampleRate: Self.sampleRate,
                     channelCount: 1,
-                    samples: systemSamples
+                    samples: bucket.systemSums
                 ),
             ]
         )

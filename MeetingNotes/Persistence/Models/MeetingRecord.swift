@@ -26,6 +26,9 @@ final class MeetingRecord {
     var endedAt: Date?
     var activeDuration: TimeInterval
     var audioManifestPath: String?
+    // nil is a legacy recording, while a deliberate removal has no path.
+    // Keep this state compatible with the original persistent schema.
+    var audioRemoved: Bool { audioManifestPath == "" }
     var createdAt: Date
     var updatedAt: Date
     var pinnedAt: Date?

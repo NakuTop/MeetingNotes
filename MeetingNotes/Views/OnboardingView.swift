@@ -23,12 +23,12 @@ struct OnboardingView: View {
                     privacyRow(
                         symbol: "lock.macwindow",
                         title: "音频与本地转录保存在这台 Mac",
-                        detail: "录音不会上传给 DeepSeek；模型在本机运行。"
+                        detail: "普通录音和导入在本机转写。仅选择「阿里云在线转录」时，本场音频和热词会发送到百炼。"
                     )
                     privacyRow(
                         symbol: "sparkles",
-                        title: "只有主动生成总结时，转录内容才会发送给 DeepSeek",
-                        detail: "是否继续写入 Notion 由你的设置决定。"
+                        title: "按需生成纪要或进行跨会议问答",
+                        detail: "文档生成使用所选的 DeepSeek 或 Codex。跨会问答发送预览中的摘录给 OpenAI。"
                     )
                     privacyRow(
                         symbol: "checkmark.shield",

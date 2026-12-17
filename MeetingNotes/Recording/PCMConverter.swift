@@ -27,6 +27,8 @@ final class PCMConverter:
 
     private let lock = NSLock()
     private var converter: AVAudioConverter?
+    // Protected by lock. Converted samples are copied out before unlocking.
+    private var captureOutput: AVAudioPCMBuffer?
     private var inputFormatSignature: InputFormatSignature?
     private var segmentStreamingState: SegmentStreamingConversionState?
     private let outputSampleRate: Double
@@ -43,6 +45,7 @@ final class PCMConverter:
     func reset() {
         lock.withLock {
             converter = nil
+            captureOutput = nil
             inputFormatSignature = nil
             segmentStreamingState = nil
         }
@@ -115,13 +118,9 @@ final class PCMConverter:
                     isEndOfStream: false
                 )
             }
-            guard
-                  let output = AVAudioPCMBuffer(
-                      pcmFormat: state.outputFormat,
-                      frameCapacity: outputFrameCapacity
-                  ) else {
-                throw PCMConverterError.unableToCreateOutputBuffer
-            }
+            let output = try Self.reusableOutput(
+                &state.output, format: state.outputFormat, capacity: outputFrameCapacity
+            )
 
             let consumedBefore = state.inputProvider.consumedFrameCount
             var conversionError: NSError?
@@ -144,18 +143,7 @@ final class PCMConverter:
             let samples: [Float]
             if output.frameLength > 0,
                let channel = output.floatChannelData?.pointee {
-                let rawSamples = UnsafeBufferPointer(
-                    start: channel,
-                    count: Int(output.frameLength)
-                ).map { $0.isFinite ? Double($0) : 0 }
-                switch amplitudePolicy {
-                case .speechLeveling:
-                    samples = Self.levelSpeech(rawSamples)
-                case .preserveAmplitude:
-                    samples = rawSamples.map {
-                        Float(min(1, max(-1, $0)))
-                    }
-                }
+                samples = process(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
             } else {
                 samples = []
             }
@@ -234,7 +222,7 @@ final class PCMConverter:
               input.format.channelCount > 0 else {
             throw PCMConverterError.invalidInputFormat
         }
-        guard let outputFormat = AVAudioFormat(
+        guard let outputFormat = captureOutput?.format ?? AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: outputSampleRate,
             channels: 1,
@@ -251,12 +239,7 @@ final class PCMConverter:
             for: input.format,
             outputFormat: outputFormat
         )
-        guard let output = AVAudioPCMBuffer(
-            pcmFormat: outputFormat,
-            frameCapacity: capacity
-        ) else {
-            throw PCMConverterError.unableToCreateOutputBuffer
-        }
+        let output = try Self.reusableOutput(&captureOutput, format: outputFormat, capacity: capacity)
 
         let inputProvider = ConverterInputProvider(input: input)
         var conversionError: NSError?
@@ -279,17 +262,7 @@ final class PCMConverter:
             throw PCMConverterError.missingOutputSamples
         }
 
-        let rawSamples = UnsafeBufferPointer(
-            start: channel,
-            count: Int(output.frameLength)
-        ).map { $0.isFinite ? Double($0) : 0 }
-        let samples: [Float]
-        switch amplitudePolicy {
-        case .speechLeveling:
-            samples = Self.levelSpeech(rawSamples)
-        case .preserveAmplitude:
-            samples = rawSamples.map { Float(min(1, max(-1, $0))) }
-        }
+        let samples = process(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
         return CapturedAudioFrame(
             timestamp: timestamp,
             sampleRate: outputSampleRate,
@@ -320,20 +293,46 @@ final class PCMConverter:
         return converter
     }
 
-    private static func levelSpeech(_ rawSamples: [Double]) -> [Float] {
-        guard !rawSamples.isEmpty else { return [] }
-        let sumOfSquares = rawSamples.reduce(0) { $0 + $1 * $1 }
-        let rms = sqrt(sumOfSquares / Double(rawSamples.count))
-        let peak = rawSamples.reduce(0) { max($0, abs($1)) }
-        guard rms > silenceFloor, peak > 0 else {
-            return Array(repeating: 0, count: rawSamples.count)
+    private static func reusableOutput(
+        _ storage: inout AVAudioPCMBuffer?, format: AVAudioFormat, capacity: AVAudioFrameCount
+    ) throws -> AVAudioPCMBuffer {
+        // The converter uses capacity to determine how much input to pull.
+        // Never substitute a larger buffer after a frame size change.
+        if let buffer = storage, buffer.frameCapacity == capacity {
+            buffer.frameLength = 0
+            return buffer
+        }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
+            throw PCMConverterError.unableToCreateOutputBuffer
+        }
+        storage = buffer
+        return buffer
+    }
+
+    private func process(_ samples: UnsafeBufferPointer<Float>) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        if amplitudePolicy == .preserveAmplitude {
+            return samples.map { $0.isFinite ? min(1, max(-1, $0)) : 0 }
         }
 
-        let speechGain = min(maximumSpeechGain, targetSpeechRMS / rms)
-        let nonAttenuatingGain = max(1, speechGain)
-        let peakSafeGain = min(nonAttenuatingGain, maximumPeak / peak)
-        return rawSamples.map { sample in
-            Float(min(maximumPeak, max(-maximumPeak, sample * peakSafeGain)))
+        // Accumulate in Double as before, without a temporary Double array.
+        var sumOfSquares = 0.0
+        var peak = 0.0
+        for value in samples where value.isFinite {
+            let sample = Double(value)
+            sumOfSquares += sample * sample
+            peak = max(peak, abs(sample))
+        }
+        let rms = sqrt(sumOfSquares / Double(samples.count))
+        guard rms > Self.silenceFloor, peak > 0 else {
+            return Array(repeating: 0, count: samples.count)
+        }
+
+        let speechGain = min(Self.maximumSpeechGain, Self.targetSpeechRMS / rms)
+        let peakSafeGain = min(max(1, speechGain), Self.maximumPeak / peak)
+        return samples.map { value in
+            guard value.isFinite else { return 0 }
+            return Float(min(Self.maximumPeak, max(-Self.maximumPeak, Double(value) * peakSafeGain)))
         }
     }
 }
@@ -423,6 +422,7 @@ private final class SegmentStreamingConversionState:
     let converter: AVAudioConverter
     let inputFormat: AVAudioFormat
     let outputFormat: AVAudioFormat
+    var output: AVAudioPCMBuffer?
     let inputProvider = SegmentStreamingInputProvider()
     private var didAppendSourceInput = false
     private var didFinishInput = false

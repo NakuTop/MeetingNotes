@@ -1112,6 +1112,65 @@ final class MeetingDetailViewModelTests: XCTestCase {
         )
     }
 
+    func testLiveProjectionExtendsOnlyContiguousSortedAppends() throws {
+        let repo = try MeetingRepository.inMemory()
+        let id = try repo.createMeeting(mode: .offline, startedAt: .now)
+        try repo.updateMeetingState(id: id, state: .recording)
+        let detail = MeetingDetailViewModel(meetingID: id, repository: repo, settingsStore: makeSettingsStore(),
+                                           action: DetailActionSpy(), titleUpdater: DetailTitleUpdaterSpy())
+        func append(_ t: Double, _ name: String? = nil) throws {
+            try repo.appendTranscript(meetingID: id, start: t, end: t + 0.8, text: "发言", speakerID: name)
+        }
+        func verify(_ count: Int) throws {
+            detail.load()
+            XCTAssertEqual(detail.liveProjectionAppendCount, count)
+            let meeting = try repo.meeting(id: id)
+            let expected = MeetingTimelineProjectionCache().snapshot(
+                version: .init(contentRevision: meeting.contentRevision, draftBoundaryRevision: 0),
+                transcripts: MeetingDetailTranscriptProjection.entries(for: meeting),
+                bookmarks: [], notes: [], screenshots: [])
+            XCTAssertEqual(detail.timelineProjection, expected)
+        }
+        try append(0)
+        try verify(1)
+        try append(3, "room-1")
+        try append(2)
+        try verify(2)
+        try append(1)
+        try verify(2)
+        try repo.updateTitle(meetingID: id, title: "改名")
+        try append(5)
+        try verify(2)
+        try append(6)
+        try verify(3)
+        try repo.finalizeMeeting(id: id, endedAt: .now, activeDuration: 7)
+        try verify(3)
+    }
+
+    func testDetailCacheEvictsColdMeetingsButKeepsDirtyDrafts() throws {
+        let container = AppContainer.inMemory()
+        func newID() throws -> UUID {
+            let id = try container.repository.createMeeting(mode: .offline, startedAt: .now)
+            try container.repository.appendTranscript(meetingID: id, start: 0, end: 1, text: "发言")
+            try container.repository.finalizeMeeting(id: id, endedAt: .now, activeDuration: 1)
+            return id
+        }
+        let dirtyID = try newID()
+        weak var dirty: MeetingDetailViewModel?
+        do {
+            let model = container.detailViewModel(for: dirtyID)
+            let turn = try XCTUnwrap(model.timelineProjection.visibleTurns.first)
+            model.updateTranscriptDraft("未保存的内容", for: MeetingTranscriptEditTarget(turn: turn))
+            dirty = model
+        }
+        weak var cold = container.detailViewModel(for: try newID())
+        XCTAssertNotNil(cold)
+        for _ in 0..<7 { _ = container.detailViewModel(for: try newID()) }
+        XCTAssertNil(cold)
+        XCTAssertTrue(dirty === container.detailViewModel(for: dirtyID))
+        XCTAssertEqual(dirty?.transcriptDrafts.first?.text, "未保存的内容")
+    }
+
     func testRefreshWhileRecordingMakesNewTranscriptVisibleAndStopsWhenReady() async throws {
         let repository = try MeetingRepository.inMemory()
         let meetingID = try repository.createMeeting(
@@ -2036,6 +2095,35 @@ final class MeetingDetailViewModelTests: XCTestCase {
 
         XCTAssertEqual(viewModel.selectedDocumentKind, .summary)
         XCTAssertEqual(viewModel.documentOperation, .idle)
+    }
+
+    func testAfterRecordingNeedsOptInAndCompletedMeetingAndCoalescesStarts() async throws {
+        let repository = try MeetingRepository.inMemory()
+        let id = try repository.createMeeting(mode: .offline, startedAt: .now)
+        try repository.appendTranscript(meetingID: id, start: 0, end: 1, text: "会议结束")
+        let settings = makeSettingsStore()
+        let manager = DetailDocumentManagerSpy()
+        let detail = MeetingDetailViewModel(meetingID: id, repository: repository, settingsStore: settings,
+            action: DetailActionSpy(), documentManager: manager, titleUpdater: DetailTitleUpdaterSpy())
+        XCTAssertFalse(settings.automaticSummary)
+        settings.automaticSummary = true
+        detail.startDocumentGeneration(automatic: true)
+        await detail.waitForGeneration()
+        XCTAssertTrue(manager.generatedKinds.isEmpty)
+        try repository.finalizeMeeting(id: id, endedAt: .now, activeDuration: 3)
+        detail.load()
+        settings.automaticSummary = false
+        detail.startDocumentGeneration(automatic: true)
+        await detail.waitForGeneration()
+        XCTAssertTrue(manager.generatedKinds.isEmpty)
+        settings.automaticSummary = true
+        detail.selectedDocumentKind = .detailedMinutes
+        detail.startDocumentGeneration(automatic: true)
+        detail.startDocumentGeneration(automatic: true)
+        await detail.waitForGeneration()
+        XCTAssertEqual(manager.generatedKinds, [.summary])
+        XCTAssertTrue(manager.syncedMeetingIDs.isEmpty)
+        XCTAssertNil(detail.generationProgress)
     }
 
     func testGenerateActsOnlyOnSelectedDocument() async throws {

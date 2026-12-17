@@ -195,7 +195,7 @@ struct LiveNotionConnectionTester: NotionConnectionTesting {
 @MainActor
 @Observable
 final class SettingsViewModel {
-    private let credentialStore: any CredentialStore
+    let credentialStore: any CredentialStore
     private let settingsStore: AppSettingsStore
     private let deepSeekTester: any DeepSeekConnectionTesting
     private let notionTester: any NotionConnectionTesting

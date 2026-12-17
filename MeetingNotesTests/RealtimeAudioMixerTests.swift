@@ -261,6 +261,18 @@ final class RealtimeAudioMixerTests: XCTestCase {
         assertSamples(frame.master.samples, equalTo: [2, -2, 4, -4])
     }
 
+    func testOverlappingSourceFramesAreAveragedBeforeMixingAndLimiting() async throws {
+        let mixer = RealtimeAudioMixer(windowSampleCount:4, holdbackWindowCount:2)
+        _ = try await mixer.ingest(frame(samples:[0,0.4,0.3,0]),source:.microphone)
+        _ = try await mixer.ingest(frame(timestamp:1/RealtimeAudioMixer.sampleRate,
+                                        samples:[0.8,0.1]),source:.microphone)
+        let emitted = try await mixer.ingest(frame(samples:[0,0.8,0,-1]),source:.system)
+        let packet = try XCTUnwrap(emitted.first)
+        assertSamples(try XCTUnwrap(packet.sourceFrames[.microphone]).samples,equalTo:[0,0.6,0.2,0])
+        assertSamples(try XCTUnwrap(packet.sourceFrames[.system]).samples,equalTo:[0,0.8,0,-1])
+        assertSamples(packet.master.samples,equalTo:[0,0.98,0.14,-0.7])
+    }
+
     func testAlignsJitteredStartsIntoFixedWindows() async throws {
         let mixer = RealtimeAudioMixer(
             windowSampleCount: 4,

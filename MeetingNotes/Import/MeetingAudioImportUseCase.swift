@@ -114,7 +114,9 @@ final class MeetingAudioImportUseCase: MeetingAudioImporting {
         do {
             try repository.saveImportedRecordingState(id: meetingID, duration: duration, state: .finalizing, errorCode: "audio_import_processing")
             onProgress(.preparingModel)
-            let service = try await serviceProvider.service()
+            let service = try await ProjectTranscriptionController.$scope.withValue(meetingID) {
+                try await serviceProvider.service()
+            }
             try Task.checkCancellation()
             let chunks = try await reader.chunks(meetingID: meetingID, track: .master)
             var drafts: [TranscriptDraft] = []

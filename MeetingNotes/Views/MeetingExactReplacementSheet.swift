@@ -5,16 +5,19 @@ struct MeetingExactReplacementSheet: View {
     @State private var searchText: String
     @State private var replacementText = ""
     @State private var isPerforming = false
+    @State private var remember = false
 
     let onClose: () -> Void
 
     init(
         viewModel: MeetingDetailViewModel,
         initialSearchText: String,
+        initialReplacement: String = "",
         onClose: @escaping () -> Void
     ) {
         self.viewModel = viewModel
         _searchText = State(initialValue: initialSearchText)
+        _replacementText = State(initialValue: initialReplacement)
         self.onClose = onClose
     }
 
@@ -46,6 +49,8 @@ struct MeetingExactReplacementSheet: View {
                             )
                     }
 
+                    Toggle("替换成功后记入本会议所在分组的专业词库", isOn: $remember)
+                        .disabled(isPerforming || max(searchText.count, replacementText.count) > 64 || replacementText.isEmpty)
                     if let preview = currentPreview {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("将替换 \(preview.totalMatches) 处")
@@ -168,6 +173,10 @@ struct MeetingExactReplacementSheet: View {
             let applied = await viewModel.confirmExactReplacement()
             isPerforming = false
             if applied {
+                if remember, let id = viewModel.meeting?.id {
+                    let store = MeetingProjects.shared
+                    store.add(preferred: replacementText, heard: searchText, to: store.project(of: id))
+                }
                 onClose()
             }
         }

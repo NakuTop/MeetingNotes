@@ -38,6 +38,7 @@ struct MeetingSpeakerReviewCatalog: Sendable {
     static func make(meeting: MeetingRecord) -> Self {
         let rowsByID = Dictionary(uniqueKeysWithValues: meeting.transcripts.map { ($0.id, $0) })
         let entries = TranscriptCorrectionResolver.resolve(transcripts: meeting.transcripts, corrections: meeting.transcriptCorrections)
+        let people = MeetingSpeakerIdentities(meeting: meeting)
         var items: [String: [SpeakerReviewItem]] = [:]
         var ungrouped = 0
         var total = 0
@@ -50,13 +51,14 @@ struct MeetingSpeakerReviewCatalog: Sendable {
                 $0.isFinal && $0.speakerID == nil && $0.attributionStatus == .uncertain &&
                     $0.reviewHint?.canGroupForReview == true && $0.reviewHint?.candidateSpeakerID == candidate
             }) else { ungrouped += 1; continue }
-            items[candidate, default: []].append(.init(id: entry.id, text: entry.text, rows: rows.map {
+            items[people.representative(candidate), default: []].append(.init(id: entry.id, text: entry.text, rows: rows.map {
                 .init(id: $0.id, start: $0.startTime, end: $0.endTime, source: $0.source, hint: $0.reviewHint!)
             }))
         }
         let groups = items.map { SpeakerReviewGroup(id: $0.key, items: $0.value.sorted { $0.start < $1.start }) }
             .sorted { ($0.items.first?.start ?? 0) < ($1.items.first?.start ?? 0) }
-        let ids = Set(meeting.transcripts.compactMap(\.speakerID)).union(groups.map(\.id))
+        let ids = Set(meeting.transcripts.lazy.filter(\.isFinal).compactMap(\.speakerID)
+            .map(people.representative)).union(groups.map(\.id))
         return .init(groups: groups, ungroupedCount: ungrouped, totalUncertainCount: total,
                      speakerIDs: ids.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
     }

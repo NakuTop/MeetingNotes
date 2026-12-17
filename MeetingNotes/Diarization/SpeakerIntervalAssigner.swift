@@ -47,8 +47,13 @@ struct SpeakerIntervalAssigner: Sendable {
                 coverage: candidates.map { $0.1.coverage }.min() ?? 0,
                 margin: candidates.map { $0.1.margin }.min() ?? 0))
         }
+        let cloud = CloudSpeakerAlignment(drafts: drafts, index: index)
         let pieces = drafts.flatMap { draft -> [(TranscriptDraft, SpeakerEvidence, TranscriptAttributionOrigin)] in
             let origin = TranscriptAttributionOrigin(startTime: draft.startTime, endTime: draft.endTime, text: draft.text)
+            if let speaker = draft.cloudSpeaker {
+                let local = resolved(start: draft.startTime, end: draft.endTime)
+                return [(draft, cloud.resolve(speaker, local: local), origin)]
+            }
             guard let units = TranscriptWordAlignment.units(in: draft) else {
                 return [(draft, resolved(start: draft.startTime, end: draft.endTime), origin)]
             }

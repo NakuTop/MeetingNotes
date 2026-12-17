@@ -104,8 +104,8 @@ if [[ "$CONFIGURATION" == "Beta" ]]; then
 else
     EXPECTED_BUNDLE_ID="com.shenminghao.MeetingNotes"
     EXPECTED_DISPLAY_NAME="会议记录"
-    EXPECTED_VERSION="1.3.6"
-    EXPECTED_BUILD="34"
+    EXPECTED_VERSION="2.0.0"
+    EXPECTED_BUILD="56"
 fi
 
 fail_metadata() {
@@ -165,6 +165,12 @@ else
     EXTRA_SIGN_FLAGS=()
     RUNTIME_SIGN_FLAGS=()
     APP_REQUIREMENTS=()
+fi
+
+# Remove local object-file paths before final signing. Keep the dSYM
+# outside the distributed bundle for symbolication.
+if [[ "$CONFIGURATION" == "Release" ]]; then
+    xcrun strip -S "$APP_EXECUTABLE"
 fi
 
 # Xcode 26 CopySwiftLibs can leave the compatibility dylib with a stale

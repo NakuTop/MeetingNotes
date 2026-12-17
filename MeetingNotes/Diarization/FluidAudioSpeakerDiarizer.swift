@@ -1,3 +1,4 @@
+@preconcurrency import CoreML
 import AVFoundation
 import FluidAudio
 import Foundation
@@ -167,6 +168,17 @@ actor FluidAudioSpeakerDiarizer: SpeakerDiarizing, VoiceprintExtracting {
         try Task.checkCancellation()
         try await prepareModelsIfNeeded()
         let result = try await engine.extractVoiceprint(samples: samples)
+        try Task.checkCancellation()
+        return result
+    }
+
+    func extractForGrouping(samples: [Float]) async throws -> VoiceprintEmbedding? {
+        _ = try VoiceprintQuality.shortSignal(samples)
+        try await acquireExclusiveOperation()
+        defer { releaseExclusiveOperation() }
+        try Task.checkCancellation()
+        try await prepareModelsIfNeeded()
+        let result = try await engine.extractForGrouping(samples: samples)
         try Task.checkCancellation()
         return result
     }
@@ -847,6 +859,17 @@ actor OfflineFluidAudioDiarizationEngine: DiarizationEngine {
 
     func extractVoiceprint(samples: [Float]) async throws -> VoiceprintEmbedding {
         try VoiceprintQuality.validate(samples: samples)
+        return try await singleSpeakerEmbedding(samples, minimumSpeech: 4)
+    }
+
+    func extractForGrouping(samples: [Float]) async throws -> VoiceprintEmbedding? {
+        _ = try VoiceprintQuality.shortSignal(samples)
+        // Use the SDK's normal segmentation and clean-frame masks on the
+        // original signal. Never repeat a word to meet a duration threshold.
+        return try await singleSpeakerEmbedding(samples, minimumSpeech: Self.productionConfig.minSegmentDuration)
+    }
+
+    private func singleSpeakerEmbedding(_ samples: [Float], minimumSpeech: Double) async throws -> VoiceprintEmbedding {
         try Task.checkCancellation()
         guard let models else { throw SpeakerDiarizationError.modelPreparationFailed }
         // Do not force a single-speaker count: that would conceal mixed speech.
@@ -855,6 +878,7 @@ actor OfflineFluidAudioDiarizationEngine: DiarizationEngine {
         let result = try await manager.process(audio: samples)
         try Task.checkCancellation()
         let speakers = Set(result.segments.map(\.speakerId))
+        guard !speakers.isEmpty else { throw VoiceprintError.poorAudio }
         guard speakers.count == 1 else { throw VoiceprintError.multipleSpeakers }
         let duration = Double(samples.count) / 16_000
         var previousEnd: Double = 0
@@ -867,7 +891,7 @@ actor OfflineFluidAudioDiarizationEngine: DiarizationEngine {
             if segment.qualityScore >= 0.5 { speech += max(0, end - max(start, previousEnd)) }
             previousEnd = max(previousEnd, end)
         }
-        guard speech >= max(4, duration * 0.6),
+        guard speech >= max(minimumSpeech, duration * 0.6),
               let id = speakers.first, let embedding = result.speakerDatabase?[id] else {
             throw VoiceprintError.poorAudio
         }
@@ -1094,6 +1118,61 @@ private struct AVAudioDiarizationConverter:
             if status == .endOfStream {
                 return totalSamples
             }
+        }
+    }
+}
+
+/// A mask is local to a single ten-second model invocation. Never compare
+/// class numbers across calls. Classes 1...3 are single speakers, 0 is
+/// silence and 4...7 indicate concurrent speakers.
+protocol VoiceBoundaryExtracting: Sendable {
+    func separationMask(_ samples: [Float]) async throws -> [Int]
+}
+
+extension FluidAudioSpeakerDiarizer: VoiceBoundaryExtracting {
+    func separationMask(_ samples: [Float]) async throws -> [Int] {
+        guard let detector = engine as? any VoiceBoundaryExtracting else { throw VoiceprintError.incompatibleModel }
+        try await acquireExclusiveOperation()
+        defer { releaseExclusiveOperation() }
+        try Task.checkCancellation()
+        try await prepareModelsIfNeeded()
+        return try await detector.separationMask(samples)
+    }
+}
+
+extension OfflineFluidAudioDiarizationEngine: VoiceBoundaryExtracting {
+    func separationMask(_ samples: [Float]) async throws -> [Int] {
+        try Task.checkCancellation()
+        guard let model = models?.segmentationModel, (1...160_000).contains(samples.count) else {
+            throw VoiceprintError.incompatibleModel
+        }
+        let tensor = try MLMultiArray(shape:[1,1,160_000],dataType:.float32)
+        tensor.withUnsafeMutableBytes { raw, _ in
+            raw.initializeMemory(as:UInt8.self,repeating:0)
+            samples.withUnsafeBytes { raw.copyMemory(from:$0) }
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary:["audio":tensor])
+        let out = try await model.prediction(from:provider)
+        try Task.checkCancellation()
+        guard let logits = (out.featureValue(for:"segments") ?? out.featureValue(for:"log_probs"))?.multiArrayValue,
+              logits.shape.count >= 2, let classes = logits.shape.last?.intValue, (7...8).contains(classes),
+              logits.count == logits.shape[logits.shape.count-2].intValue * classes,
+              logits.dataType == .float32, logits.strides.last?.intValue == 1,
+              logits.strides[logits.shape.count-2].intValue == classes else {
+            throw VoiceprintError.incompatibleModel
+        }
+        let frames = logits.count / classes
+        guard (100...2000).contains(frames) else { throw VoiceprintError.incompatibleModel }
+        return logits.withUnsafeBytes { buffer in
+            let values = buffer.bindMemory(to:Float.self)
+            var mask = [Int]()
+            mask.reserveCapacity(frames)
+            for offset in stride(from:0,to:logits.count,by:classes) {
+                var best = 0
+                for c in 1..<classes where values[offset+c] > values[offset+best] { best = c }
+                mask.append(values[offset+best].isFinite ? best : 0)
+            }
+            return mask
         }
     }
 }

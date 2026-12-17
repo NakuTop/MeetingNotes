@@ -49,6 +49,7 @@ final class AppContainer {
     private let settingsStore: AppSettingsStore
     private let voiceprintLibrary: LocalVoiceprintLibrary
     private let voiceprintReader: VoiceprintClipReader
+    private let localASR: TranscriptionModelController
     private let summarizeAndArchiveUseCase: SummarizeAndArchiveUseCase
     let meetingDocumentsUseCase: MeetingDocumentsUseCase
     private let meetingTitleUpdater: any MeetingTitleUpdating
@@ -56,7 +57,6 @@ final class AppContainer {
         any MeetingSpeakerDiarizationRetrying
     private let operationGate: MeetingOperationGate
     private let pendingMeetingEditFlusher: MeetingDetailPendingEditFlusher
-    private var detailViewModels: [UUID: MeetingDetailViewModel] = [:]
 
     init(
         repository: MeetingRepository,
@@ -181,6 +181,9 @@ final class AppContainer {
         let transcriptionModelController = TranscriptionModelController(
             storage: Self.transcriptionModelStorage
         )
+        localASR = transcriptionModelController
+        let credentialStore = credentialStore ?? KeychainCredentialStore()
+        let routed = ProjectTranscriptionController(local: transcriptionModelController, credentials: credentialStore)
         let sourceLoader = MeetingAudioSourceLoader(fileStore: fileStore)
         let speakerDiarizer = FluidAudioSpeakerDiarizer(
             modelsDirectory: Self.fluidAudioModelsFolder,
@@ -192,7 +195,8 @@ final class AppContainer {
             store: EncryptedVoiceprintStore(directory: voiceprintDirectory,
                 keys: VoiceprintKeychainKey(service:
                     (Bundle.main.bundleIdentifier ?? "com.shenminghao.MeetingNotes") + ".voiceprints")),
-            extractor: speakerDiarizer, enabled: settingsStore.localVoiceprintsEnabled
+            extractor: DualVoiceprintExtractor(primary: speakerDiarizer), enabled: settingsStore.localVoiceprintsEnabled,
+            retainOriginals: settingsStore.rememberVoices == true
         )
         voiceprintReader = VoiceprintClipReader(reader: MeetingTrackAudioReader(sourceLoader: sourceLoader))
         if let modelPreparer {
@@ -221,7 +225,7 @@ final class AppContainer {
             recordingPresentation: recordingPresentationStore,
             captureInterruptionReporter: controlRouter,
             sourceLoader: sourceLoader,
-            transcriptionModelController: transcriptionModelController,
+            transcriptionModelController: routed,
             transcriptionQualityPreference:
                 transcriptionQualityPreference,
             speakerDiarizer: speakerDiarizer,
@@ -237,7 +241,6 @@ final class AppContainer {
         )
         self.coordinator = coordinator
         let httpClient = URLSessionHTTPClient()
-        let credentialStore = credentialStore ?? KeychainCredentialStore()
         let operationGate = MeetingOperationGate()
         self.operationGate = operationGate
         let onlineTranscriptRebuilder = OnlineMeetingTranscriptRebuilder(
@@ -284,7 +287,7 @@ final class AppContainer {
             repository: repository, fileStore: fileStore, settings: settingsStore,
             coordinator: coordinator, operationGate: operationGate,
             serviceProvider: PreferredTranscriptionServiceProvider(
-                controller: transcriptionModelController, preference: transcriptionQualityPreference),
+                controller: routed, preference: transcriptionQualityPreference),
             reader: importReader,
             finalizer: SpeakerAwareTranscriptFinalizer(reader: importReader,
                 sourceLoader: sourceLoader, diarizer: speakerDiarizer)
@@ -292,6 +295,7 @@ final class AppContainer {
         let libraryViewModel = MeetingLibraryViewModel(
             repository: repository,
             fileDeleter: fileStore,
+            preservation: VoicePreservation(library: voiceprintLibrary, reader: voiceprintReader, settings: settingsStore),
             starter: coordinator,
             audioImporter: audioImporter,
             titleUpdater: titleUpdater,
@@ -381,12 +385,32 @@ final class AppContainer {
             updateCoordinator: updateCoordinator,
             updateAbout: updateAbout
         )
+        controlRouter.afterStop = { [weak self] meetingID in
+            guard let self else { return }
+            self.prepareCompletedMeeting(meetingID, summarize: self.settingsStore.automaticSummary)
+        }
+        libraryViewModel.onImportCompleted = { [weak self] meetingID in
+            // Importing or retrying a file never opts it in to remote summarization.
+            self?.prepareCompletedMeeting(meetingID, summarize: false)
+        }
+        libraryViewModel.cancelVoicePreparation = { [weak self] meetingID in
+            self?.pendingMeetingEditFlusher.existing(meetingID)?.cancelVoicePreparation()
+        }
         controlRouter.connect(
             coordinator: coordinator,
             panelController: panelController,
             libraryViewModel: libraryViewModel,
             annotationViewModel: recordingAnnotationViewModel
         )
+    }
+
+    private func prepareCompletedMeeting(_ meetingID: UUID, summarize: Bool) {
+        guard !libraryViewModel.deletingMeetingIDs.contains(meetingID),
+              settingsStore.localVoiceprintsEnabled || summarize else { return }
+        let detail = detailViewModel(for: meetingID)
+        detail.load()
+        if settingsStore.localVoiceprintsEnabled { detail.prepareMeetingVoices() }
+        if summarize { detail.startDocumentGeneration(automatic: true) }
     }
 
     static func live() throws -> AppContainer {
@@ -433,11 +457,11 @@ final class AppContainer {
 
     func makeVoiceprintManagementPanel() -> VoiceprintPanelModel {
         VoiceprintPanelModel(library: voiceprintLibrary, reader: voiceprintReader,
-            settings: settingsStore, selection: nil, onConfirmName: { _ in false })
+            settings: settingsStore, repository: repository, selection: nil, onConfirmName: { _ in false })
     }
 
     func detailViewModel(for meetingID: UUID) -> MeetingDetailViewModel {
-        if let existing = detailViewModels[meetingID] {
+        if let existing = pendingMeetingEditFlusher.existing(meetingID) {
             return existing
         }
         let viewModel = MeetingDetailViewModel(
@@ -451,9 +475,9 @@ final class AppContainer {
             recordingPresentationStore: recordingPresentationStore,
             fileStore: fileStore,
             voiceprintLibrary: voiceprintLibrary,
-            voiceprintReader: voiceprintReader
+            voiceprintReader: voiceprintReader,
+            localASR: localASR
         )
-        detailViewModels[meetingID] = viewModel
         pendingMeetingEditFlusher.register(viewModel)
         return viewModel
     }
@@ -466,14 +490,35 @@ private enum MeetingDetailPendingEditFlushError: Error {
 @MainActor
 private final class MeetingDetailPendingEditFlusher:
     PendingMeetingEditFlushing {
-    private var viewModels: [UUID: MeetingDetailViewModel] = [:]
+    private struct Reference {
+        weak var model: MeetingDetailViewModel?
+    }
+
+    // Views may still own a model during a transition. Preserve its identity
+    // and include it in flushes without retaining every transcript forever.
+    private var registered: [UUID: Reference] = [:]
+    private var retained: [MeetingDetailViewModel] = []
+
+    func existing(_ id: UUID) -> MeetingDetailViewModel? {
+        guard let model = registered[id]?.model else { return nil }
+        if retained.last !== model { register(model) }
+        return model
+    }
 
     func register(_ viewModel: MeetingDetailViewModel) {
-        viewModels[viewModel.meetingID] = viewModel
+        registered = registered.filter { $0.value.model != nil }
+        registered[viewModel.meetingID] = Reference(model: viewModel)
+        retained.removeAll { $0 === viewModel }
+        retained.append(viewModel)
+        // Keep the current detail and the last three idle meetings. Edits,
+        // undo, failed saves, active recordings and ongoing jobs stay pinned.
+        while retained.count > 4, let i = retained.dropLast().firstIndex(where: { $0.canEvictFromDetailCache }) {
+            retained.remove(at: i)
+        }
     }
 
     func flushAllEdits() async throws {
-        for viewModel in viewModels.values {
+        for viewModel in registered.values.compactMap({ $0.model }) {
             await viewModel.flushEdits()
             if case .failed = viewModel.localSaveState {
                 throw MeetingDetailPendingEditFlushError.localSaveFailed(
@@ -487,6 +532,7 @@ private final class MeetingDetailPendingEditFlusher:
 @MainActor
 private final class MeetingControlRouter:
     MeetingCaptureInterruptionReporting {
+    var afterStop: ((UUID) -> Void)?
     private var coordinator: MeetingCoordinator?
     private weak var panelController: FloatingPanelController?
     private weak var libraryViewModel: MeetingLibraryViewModel?
@@ -529,6 +575,7 @@ private final class MeetingControlRouter:
                     try await coordinator.stop()
                     self?.libraryViewModel?.load()
                     self?.libraryViewModel?.select(meetingID)
+                    if let meetingID { self?.afterStop?(meetingID) }
                 case .bookmark:
                     try await coordinator.bookmark()
                     self?.libraryViewModel?.load()

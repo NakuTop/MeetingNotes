@@ -55,6 +55,7 @@ protocol MeetingDocumentArchiving: AnyObject {
 
 @MainActor
 protocol MeetingDocumentManaging: AnyObject {
+    func recoverInterruptedWork(for meeting: MeetingRecord) throws
     func generate(
         meetingID: UUID,
         kind: MeetingDocumentKind,
@@ -80,6 +81,8 @@ protocol MeetingDocumentManaging: AnyObject {
 
 @MainActor
 extension MeetingDocumentManaging {
+    func recoverInterruptedWork(for meeting: MeetingRecord) throws {}
+
     func generate(
         meetingID: UUID,
         kind: MeetingDocumentKind
@@ -313,16 +316,22 @@ final class MeetingDocumentsUseCase: MeetingDocumentManaging {
             operationGate.release(.summarizeArchive, for: meetingID)
         }
 
+        try Task.checkCancellation()
         let meeting = try repository.meeting(id: meetingID)
         let stableState = try validatedStableState(meeting.state)
         let input = MeetingDocumentInputBuilder.inputs(for: meeting)
         guard !input.transcripts.isEmpty else {
             throw MeetingDocumentsError.noFinalTranscript
         }
-        guard let apiKey = try nonemptyCredential(.deepSeekAPIKey) else {
-            throw MeetingDocumentsError.missingDeepSeekCredential
-        }
-        let generationModel = settingsStore.deepSeekModel
+        let useCodex = settingsStore.codexDocuments
+        let apiKey: String
+        if useCodex { apiKey = "" }
+        else if let stored = try nonemptyCredential(.deepSeekAPIKey) { apiKey = stored }
+        else { throw MeetingDocumentsError.missingDeepSeekCredential }
+        let generationModel = useCodex ? settingsStore.codexDocumentSelection.generationModel : settingsStore.deepSeekModel
+        let projects = MeetingProjects.shared
+        let terms = projects.terms(in: projects.project(of: meetingID)).prefix(64).map(\.preferred)
+        let title = terms.isEmpty ? meeting.title : meeting.title + "\n专业词表（仅辅助拼写） " + terms.joined(separator: "、")
         let observedMeetingContentRevision = meeting.contentRevision
 
         do {
@@ -338,21 +347,26 @@ final class MeetingDocumentsUseCase: MeetingDocumentManaging {
                 generated = try await summaryGenerator.summarize(
                     apiKey: apiKey,
                     input: MeetingSummaryInput(
-                        title: meeting.title,
+                        title: title,
                         transcripts: input.transcripts,
                         bookmarks: input.bookmarks,
                         userNotes: input.userNotes
                     ),
                     model: generationModel
                 )
+                // A provider can finish successfully after the user cancelled.
+                // Reuse the existing cancellation rollback before persisting any result.
+                try Task.checkCancellation()
             } catch {
                 try restoreStableState(meetingID: meetingID, state: stableState)
                 if Self.isCancellation(error) {
                     throw error
                 }
+                await DocumentRun.issue?(DocumentRun.reason(error, codex: useCodex))
                 throw MeetingDocumentsError.generationFailed(kind)
             }
             guard Self.isValid(generated) else {
+                await DocumentRun.issue?((useCodex ? "Codex" : "DeepSeek") + " 返回的文档缺少必要内容，请重新生成。")
                 try restoreStableState(meetingID: meetingID, state: stableState)
                 throw MeetingDocumentsError.invalidGeneratedDocument(kind)
             }
@@ -365,6 +379,8 @@ final class MeetingDocumentsUseCase: MeetingDocumentManaging {
                         observedMeetingContentRevision,
                     replacingManualEdits: replacingManualEdits
                 )
+                projects.remember(generated.citations, meeting: meetingID,
+                    items: generated.keyPoints + generated.decisions + generated.actionItems.map(\.task), inputs: input.transcripts)
             } catch {
                 try restoreStableState(meetingID: meetingID, state: stableState)
                 if let repositoryError =
@@ -380,21 +396,26 @@ final class MeetingDocumentsUseCase: MeetingDocumentManaging {
                     .detailedMinutes(
                         apiKey: apiKey,
                         input: MeetingSummaryInput(
-                            title: meeting.title,
+                            title: title,
                             transcripts: input.transcripts,
                             bookmarks: input.bookmarks,
                             userNotes: input.userNotes
                         ),
                         model: generationModel
                     )
+                // A provider can finish successfully after the user cancelled.
+                // Reuse the existing cancellation rollback before persisting any result.
+                try Task.checkCancellation()
             } catch {
                 try restoreStableState(meetingID: meetingID, state: stableState)
                 if Self.isCancellation(error) {
                     throw error
                 }
+                await DocumentRun.issue?(DocumentRun.reason(error, codex: useCodex))
                 throw MeetingDocumentsError.generationFailed(kind)
             }
             guard Self.isValid(generated) else {
+                await DocumentRun.issue?((useCodex ? "Codex" : "DeepSeek") + " 返回的文档缺少必要内容，请重新生成。")
                 try restoreStableState(meetingID: meetingID, state: stableState)
                 throw MeetingDocumentsError.invalidGeneratedDocument(kind)
             }
@@ -408,6 +429,8 @@ final class MeetingDocumentsUseCase: MeetingDocumentManaging {
                         observedMeetingContentRevision,
                     replacingManualEdits: replacingManualEdits
                 )
+                projects.remember(generated.citations, meeting: meetingID,
+                    items: generated.openQuestions + generated.decisions + generated.actionItems.map(\.task), inputs: input.transcripts)
             } catch {
                 try restoreStableState(meetingID: meetingID, state: stableState)
                 if let repositoryError =
@@ -723,7 +746,19 @@ final class MeetingDocumentsUseCase: MeetingDocumentManaging {
               !operationGate.isActive(for: meetingID) else {
             throw MeetingDocumentsError.operationInProgress
         }
-        try recoverPendingStateIfNeeded(meetingID: meetingID)
+        try recoverInterruptedWork(for: repository.meeting(id: meetingID))
+    }
+
+    func recoverInterruptedWork(for meeting: MeetingRecord) throws {
+        guard !operationGate.isActive(for: meeting.id) else { return }
+        // A failed in-process rollback knows the exact previous state. Prefer
+        // that snapshot to inferring the state after a process interruption.
+        try recoverPendingStateIfNeeded(meetingID: meeting.id)
+        do {
+            try repository.recoverInterruptedDocumentWork(for: meeting, gate: operationGate)
+        } catch {
+            throw MeetingDocumentsError.localPersistenceFailed
+        }
     }
 
     private func recoverPendingStateIfNeeded(meetingID: UUID) throws {
@@ -823,30 +858,7 @@ enum MeetingDocumentInputBuilder {
         bookmarks: [MeetingBookmarkInput],
         userNotes: [MeetingUserNoteInput]
     ) {
-        let canonicalTranscripts = TranscriptCorrectionResolver.resolve(
-            transcripts: meeting.transcripts.filter(\.isFinal),
-            corrections: meeting.transcriptCorrections
-        )
-        let customSpeakerNames = meeting.speakerDisplayNames
-        let transcripts = canonicalTranscripts.compactMap {
-            transcript -> MeetingTranscriptInput? in
-            guard let text = TranscriptTextSanitizer.nonEmpty(
-                transcript.text
-            ) else {
-                return nil
-            }
-            return MeetingTranscriptInput(
-                startTime: transcript.startTime,
-                endTime: transcript.endTime,
-                text: text,
-                speakerLabel: TranscriptSpeakerLabelPolicy.label(
-                    speakerID: transcript.speakerID,
-                    source: transcript.source,
-                    customNames: customSpeakerNames,
-                    attributionStatus: transcript.attributionStatus
-                )
-            )
-        }
+        let transcripts = speech(for: meeting)
         let bookmarks = meeting.bookmarks
             .sorted { $0.timestamp < $1.timestamp }
             .map { bookmark in
@@ -865,7 +877,39 @@ enum MeetingDocumentInputBuilder {
                     excerpt: excerpt
                 )
             }
-        let userNotes = meeting.notes
+        return (transcripts, bookmarks, notes(for: meeting))
+    }
+
+    static func speech(for meeting: MeetingRecord) -> [MeetingTranscriptInput] {
+        let canonicalTranscripts = TranscriptCorrectionResolver.resolve(
+            transcripts: meeting.transcripts.filter(\.isFinal),
+            corrections: meeting.transcriptCorrections
+        )
+        let customSpeakerNames = meeting.speakerDisplayNames
+        return canonicalTranscripts.compactMap {
+            transcript -> MeetingTranscriptInput? in
+            guard let text = TranscriptTextSanitizer.nonEmpty(
+                transcript.text
+            ) else {
+                return nil
+            }
+            return MeetingTranscriptInput(
+                startTime: transcript.startTime,
+                endTime: transcript.endTime,
+                text: text,
+                speakerLabel: TranscriptSpeakerLabelPolicy.label(
+                    speakerID: transcript.speakerID,
+                    source: transcript.source,
+                    customNames: customSpeakerNames,
+                    attributionStatus: transcript.attributionStatus == .inferred || transcript.sourceEvidence == .possibleEcho
+                        ? .uncertain : transcript.attributionStatus
+                )
+            )
+        }
+    }
+
+    static func notes(for meeting: MeetingRecord) -> [MeetingUserNoteInput] {
+        return meeting.notes
             .enumerated()
             .sorted { lhs, rhs in
                 let left = lhs.element
@@ -895,7 +939,6 @@ enum MeetingDocumentInputBuilder {
                     text: text
                 )
             }
-        return (transcripts, bookmarks, userNotes)
     }
 }
 

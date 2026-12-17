@@ -41,6 +41,9 @@ struct EncryptedVoiceprintStore: VoiceprintStoring {
     private var file: URL { directory.appendingPathComponent("profiles-v1.aesgcm") }
     private static let context = Data("MeetingNotes.local-voiceprints.v1".utf8)
 
+    // Bounded ciphertext for 64 profiles including their inactive paired embeddings.
+    private static let maximumBytes = 48_000_000
+
     private struct Archive: Codable {
         var schemaVersion = 1
         let profiles: [LocalVoiceprintProfile]
@@ -50,7 +53,7 @@ struct EncryptedVoiceprintStore: VoiceprintStoring {
         guard FileManager.default.fileExists(atPath: file.path) else { return [] }
         do {
             let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size > 0, size <= 2_000_000 else { throw VoiceprintError.storageUnavailable }
+            guard size > 0, size <= Self.maximumBytes else { throw VoiceprintError.storageUnavailable }
             let key = SymmetricKey(data: try keys.key(createIfMissing: false))
             let box = try AES.GCM.SealedBox(combined: Data(contentsOf: file))
             let plain = try AES.GCM.open(box, using: key, authenticating: Self.context)
@@ -83,7 +86,7 @@ struct EncryptedVoiceprintStore: VoiceprintStoring {
             let key = SymmetricKey(data: try keys.key(createIfMissing: true))
             let plain = try JSONEncoder().encode(Archive(profiles: profiles))
             let sealed = try AES.GCM.seal(plain, using: key, authenticating: Self.context)
-            guard let data = sealed.combined else { throw VoiceprintError.storageUnavailable }
+            guard let data = sealed.combined, data.count <= Self.maximumBytes else { throw VoiceprintError.storageUnavailable }
             // Set permissions before atomic replacement, so every failure
             // leaves the previous library intact. Only ciphertext touches disk.
             let temporary = directory.appendingPathComponent(".\(UUID().uuidString).tmp")

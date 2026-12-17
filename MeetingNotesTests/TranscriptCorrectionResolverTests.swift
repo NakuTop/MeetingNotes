@@ -3,6 +3,40 @@ import XCTest
 
 @MainActor
 final class TranscriptCorrectionResolverTests: XCTestCase {
+    func testEditedEchoShowsConfirmedSpeakerOnlyForUnanimousManualRows() throws {
+        let rows = (0..<2).map { i in
+            transcript(id: UUID(), start: Double(i), end: Double(i + 1), text: "发言",
+                       speakerID: "room-2", source: .room, sequenceIndex: i)
+        }
+        for row in rows {
+            row.attributionStatus = .manuallyAssigned
+            row.sourceEvidence = .possibleEcho
+        }
+        let edit = correction(id: UUID(), anchorStart: 0, anchorEnd: 2, source: .room,
+                              originalText: "发言发言", replacementText: "修订后的发言",
+                              transcriptIDs: rows.map(\.id))
+        func resolved() throws -> CanonicalTranscriptEntry {
+            try XCTUnwrap(TranscriptCorrectionResolver.resolve(transcripts: rows, corrections: [edit]).first)
+        }
+        let confirmed = try resolved()
+        XCTAssertEqual(confirmed.attributionStatus, .manuallyAssigned)
+        XCTAssertEqual(confirmed.sourceEvidence, .possibleEcho)
+        XCTAssertEqual(confirmed.text, edit.replacementText)
+        XCTAssertEqual(TranscriptSpeakerLabelPolicy.label(speakerID: confirmed.speakerID, source: .room,
+            customNames: ["room-2": "小林"], attributionStatus: confirmed.attributionStatus), "小林")
+
+        rows[1].attributionStatus = .attributed
+        XCTAssertEqual(try resolved().attributionStatus, .uncertain)
+        rows[1].attributionStatus = .overlapping
+        XCTAssertEqual(try resolved().attributionStatus, .overlapping)
+        rows[1].attributionStatus = .manuallyAssigned
+        rows[1].speakerID = "room-3"
+        XCTAssertNil(try resolved().speakerID)
+        XCTAssertEqual(try resolved().attributionStatus, .uncertain)
+        for row in rows { row.speakerID = nil }
+        XCTAssertEqual(try resolved().attributionStatus, .uncertain)
+    }
+
     func testMeetingWithoutCorrectionsUsesGeneratedTranscriptText() {
         let earlierID = uuid("00000000-0000-0000-0000-000000000001")
         let laterID = uuid("00000000-0000-0000-0000-000000000002")

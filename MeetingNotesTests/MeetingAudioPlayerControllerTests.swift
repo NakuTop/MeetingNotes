@@ -110,6 +110,30 @@ final class MeetingAudioPlayerControllerTests: XCTestCase {
         XCTAssertEqual(controller.waveform, [])
     }
 
+    func testExcerptStopsWithPaddingAndScrubbingCancelsBoundary() async {
+        let id = UUID()
+        let engine = PlaybackEngineSpy()
+        let player = makeController(sources: [id: makeSource(meetingID: id, duration: 12)], engine: engine)
+        XCTAssertFalse(player.playExcerpt(start: 2, end: 4))
+        await player.prepare(meetingID: id)
+        XCTAssertFalse(player.playExcerpt(start: .nan, end: 4))
+        XCTAssertFalse(player.playExcerpt(start: 7, end: 6))
+        XCTAssertTrue(player.playExcerpt(start: 2, end: 5))
+        XCTAssertEqual(player.currentTime, 1.75)
+        engine.emitTime(4.9, for: id)
+        XCTAssertEqual(player.state, .playing)
+        engine.emitTime(5.4, for: id)
+        XCTAssertEqual(player.state, .paused)
+        XCTAssertNil(player.excerptEnd)
+        XCTAssertTrue(player.playExcerpt(start: 0, end: 4))
+        player.beginSeeking(to: 0.6)
+        player.endSeeking(at: 0.6)
+        engine.emitTime(8, for: id)
+        XCTAssertNil(player.excerptEnd)
+        XCTAssertEqual(player.state, .playing)
+        player.stop()
+    }
+
     func testPlayPauseAndPeriodicUpdatesPreserveAndClampCurrentTime() async {
         let meetingID = UUID()
         let engine = PlaybackEngineSpy()

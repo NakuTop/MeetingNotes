@@ -2,6 +2,7 @@ import Foundation
 
 enum CredentialKey: String, CaseIterable, Equatable, Sendable {
     case deepSeekAPIKey = "deepseek-api-key"
+    case bailian = "aliyun-bailian-asr"
     case notionToken = "notion-token"
 }
 

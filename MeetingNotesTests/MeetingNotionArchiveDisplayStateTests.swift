@@ -101,6 +101,26 @@ final class MeetingNotionArchiveDisplayStateTests: XCTestCase {
         )
     }
 
+    func testSidebarReadsDocumentRelationshipsOnlyForLegacyPages() {
+        var reads = 0
+        func loadState() -> MeetingDocumentArchiveState? {
+            reads += 1
+            return nil
+        }
+        func displayed(page: Bool, state: String?) -> MeetingNotionArchiveDisplayState {
+            MeetingNotionArchiveDisplayState.resolve(
+                notionSyncStateRawValue: state, contentRevision: 7, syncedContentRevision: 7,
+                summary: loadState(), detailedMinutes: loadState(), legacyMeetingState: .archived,
+                hasNotionPage: page
+            )
+        }
+        XCTAssertEqual(displayed(page: false, state: nil), .none)
+        XCTAssertEqual(displayed(page: true, state: MeetingNotionSyncState.synced.rawValue), .complete)
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(displayed(page: true, state: "unknown"), .complete)
+        XCTAssertEqual(reads, 2)
+    }
+
     func testEveryDisplayStateUsesValidSymbolAndExactAccessibilityLabel() {
         let cases: [(
             MeetingNotionArchiveDisplayState,

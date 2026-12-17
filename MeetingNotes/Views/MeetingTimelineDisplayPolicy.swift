@@ -150,6 +150,7 @@ final class MeetingTimelineProjectionCache {
     private struct CachedProjection {
         let version: MeetingTimelineProjectionVersion
         let input: Input
+        let rawTurns: [TranscriptDisplayTurn]
         let snapshot: MeetingTimelineProjectionSnapshot
     }
 
@@ -202,64 +203,45 @@ final class MeetingTimelineProjectionCache {
             return cached.snapshot
         }
 
-        let result: MeetingTimelineProjectionSnapshot
+        let rawTurns: [TranscriptDisplayTurn]
+        let boundaries = notes.map(\.timestamp) + screenshots.map(\.timestamp)
         if let cached,
-           cached.version.draftBoundaryRevision
-                == version.draftBoundaryRevision,
-           let incremental = incrementalSnapshot(
-               cached: cached,
-               input: input,
-               bookmarks: bookmarks,
-               notes: notes,
-               screenshots: screenshots
-           ) {
+           cached.version.draftBoundaryRevision == version.draftBoundaryRevision,
+           canAppend(cached: cached, input: input) {
             incrementalAppendCount += 1
-            result = incremental
+            rawTurns = TranscriptDisplayPolicy.appending(
+                Array(input.transcripts.dropFirst(cached.input.transcripts.count)),
+                to: cached.rawTurns,
+                bookmarks: bookmarks,
+                preservingDraftTargets: input.preservingDraftTargets,
+                uncertainGroupingBoundaries: boundaries
+            )
         } else {
             fullRebuildCount += 1
-            result = fullSnapshot(
-                input: input,
+            rawTurns = TranscriptDisplayPolicy.turns(
+                from: input.transcripts,
                 bookmarks: bookmarks,
-                notes: notes,
-                screenshots: screenshots
+                preservingDraftTargets: input.preservingDraftTargets,
+                uncertainGroupingBoundaries: boundaries
             )
         }
 
-        cached = CachedProjection(
-            version: version,
-            input: input,
-            snapshot: result
-        )
+        // Identity affects badges and choices only. Text editing, replay and
+        // incremental append must respect the original turn boundaries.
+        let people = MeetingSpeakerIdentities(names: customSpeakerNames, entries: transcripts)
+        var turns = rawTurns
+        if people.hasAliases {
+            for index in turns.indices {
+                if let id = turns[index].speakerID { turns[index].speakerID = people.representative(id) }
+            }
+        }
+        let result = makeSnapshot(turns: turns, notes: notes, screenshots: screenshots,
+                                  customSpeakerNames: customSpeakerNames)
+        cached = CachedProjection(version: version, input: input, rawTurns: rawTurns, snapshot: result)
         return result
     }
 
-    private func fullSnapshot(
-        input: Input,
-        bookmarks: [BookmarkRecord],
-        notes: [MeetingNoteRecord],
-        screenshots: [MeetingScreenshotRecord]
-    ) -> MeetingTimelineProjectionSnapshot {
-        let turns = TranscriptDisplayPolicy.turns(
-            from: input.transcripts,
-            bookmarks: bookmarks,
-            preservingDraftTargets: input.preservingDraftTargets,
-            uncertainGroupingBoundaries: notes.map(\.timestamp) + screenshots.map(\.timestamp)
-        )
-        return makeSnapshot(
-            turns: turns,
-            notes: notes,
-            screenshots: screenshots,
-            customSpeakerNames: input.customSpeakerNames
-        )
-    }
-
-    private func incrementalSnapshot(
-        cached: CachedProjection,
-        input: Input,
-        bookmarks: [BookmarkRecord],
-        notes: [MeetingNoteRecord],
-        screenshots: [MeetingScreenshotRecord]
-    ) -> MeetingTimelineProjectionSnapshot? {
+    private func canAppend(cached: CachedProjection, input: Input) -> Bool {
         let previous = cached.input
         guard input.bookmarks == previous.bookmarks,
               input.notes == previous.notes,
@@ -274,23 +256,8 @@ final class MeetingTimelineProjectionCache {
                   previous: previous.transcripts,
                   current: input.transcripts
               ),
-              !cached.snapshot.visibleTurns.isEmpty else {
-            return nil
-        }
-
-        let turns = TranscriptDisplayPolicy.appending(
-            Array(input.transcripts.dropFirst(previous.transcripts.count)),
-            to: cached.snapshot.visibleTurns,
-            bookmarks: bookmarks,
-            preservingDraftTargets: input.preservingDraftTargets,
-            uncertainGroupingBoundaries: notes.map(\.timestamp) + screenshots.map(\.timestamp)
-        )
-        return makeSnapshot(
-            turns: turns,
-            notes: notes,
-            screenshots: screenshots,
-            customSpeakerNames: input.customSpeakerNames
-        )
+              !cached.rawTurns.isEmpty else { return false }
+        return true
     }
 
     private func appendedEntriesAreChronological(

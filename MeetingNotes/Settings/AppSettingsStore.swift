@@ -35,6 +35,64 @@ final class AppSettingsStore {
         }
     }
 
+    // No name, recording, or embedding in defaults. Reject just this local
+    // combination of meeting, group, sample and profile.
+    func rejectVoice(_ key: String) {
+        let previous = defaults.stringArray(forKey: "voice.discarded") ?? []
+        defaults.set(Array((previous.filter { $0 != key } + [key]).suffix(256)), forKey: "voice.discarded")
+    }
+
+    func hasRejectedVoice(_ key: String) -> Bool {
+        defaults.stringArray(forKey: "voice.discarded")?.contains(key) == true
+    }
+
+    // Store bounded opaque keys only, never names, quotes or speech features.
+    func deferVoiceQuestion(_ key: String, until: Date) {
+        var list = defaults.dictionary(forKey: "voice.askLater") as? [String:Double] ?? [:]
+        list = list.filter { $0.value > Date().timeIntervalSince1970 }
+        list[key] = until.timeIntervalSince1970
+        if list.count > 256, let first = list.min(by: { $0.value < $1.value })?.key {
+            list.removeValue(forKey: first)
+        }
+        defaults.set(list, forKey: "voice.askLater")
+    }
+
+    func questionHidden(_ key: String, now: Date = .now) -> Bool {
+        let list = defaults.dictionary(forKey: "voice.askLater") as? [String:Double]
+        return (list?[key] ?? 0) > now.timeIntervalSince1970 || hasRejectedVoice(key)
+    }
+
+    var automaticSummary: Bool {
+        get { defaults.bool(forKey: "documents.afterRecording") }
+        set { defaults.set(newValue, forKey: "documents.afterRecording") }
+    }
+
+    var codexDocumentSelection: CodexSelection {
+        get {
+            defaults.string(forKey: CodexSelection.preferenceKey)
+                .flatMap(CodexSelection.init(generationModel:)) ?? .automatic
+        }
+        set { defaults.set(newValue.generationModel, forKey: CodexSelection.preferenceKey) }
+    }
+
+    var codexDocuments: Bool {
+        get { defaults.bool(forKey: "projects.codexDocuments") }
+        set { defaults.set(newValue, forKey: "projects.codexDocuments") }
+    }
+
+    // nil = this installation has never asked. A decline is remembered too.
+    var rememberVoices: Bool? {
+        get {
+            access(keyPath: \AppSettingsStore.rememberVoices)
+            return defaults.object(forKey: "settings.voiceOriginals.v1") as? Bool
+        }
+        set {
+            withMutation(keyPath: \AppSettingsStore.rememberVoices) {
+                defaults.set(newValue, forKey: "settings.voiceOriginals.v1")
+            }
+        }
+    }
+
     var localVoiceprintsEnabled: Bool {
         get {
             access(keyPath: \AppSettingsStore.localVoiceprintsEnabled)
@@ -226,5 +284,21 @@ final class AppSettingsStore {
             return
         }
         defaults.set(trimmed, forKey: key)
+    }
+}
+
+extension AppSettingsStore {
+    // A skipped group is scoped to this meeting and its first transcript row.
+    // A newly diarized group reusing "room-1" is a different question.
+    func skippedSpeakerKeys() -> Set<String> {
+        Set(defaults.stringArray(forKey: "voice.roster.skipped") ?? [])
+    }
+
+    func markSpeakersSkipped(_ keys: [String], skipped: Bool) {
+        guard !keys.isEmpty else { return }
+        let changed = Set(keys)
+        var values = (defaults.stringArray(forKey: "voice.roster.skipped") ?? []).filter { !changed.contains($0) }
+        if skipped { values += changed.sorted() }
+        defaults.set(Array(values.suffix(4096)), forKey: "voice.roster.skipped")
     }
 }

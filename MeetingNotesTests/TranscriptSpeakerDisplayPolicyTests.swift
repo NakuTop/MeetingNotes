@@ -3,7 +3,7 @@ import XCTest
 
 final class TranscriptSpeakerDisplayPolicyTests: XCTestCase {
     @MainActor
-    func testUncertaintyMetadataSurvivesWhileBadgesShowAutomaticSpeakerNumbers() {
+    func testUncertaintyMetadataSurvivesWithoutClaimingASpecificIdentity() {
         let transcript = TranscriptRecord(startTime: 0, endTime: 2, text: "需要核对的发言", isFinal: true,
                                           sourceRawValue: TranscriptAudioSource.room.rawValue,
                                           attributionStatus: .overlapping, sourceEvidence: .possibleEcho)
@@ -14,21 +14,21 @@ final class TranscriptSpeakerDisplayPolicyTests: XCTestCase {
         XCTAssertEqual(turns.first?.attributionStatus, .overlapping)
         XCTAssertEqual(turns.first?.sourceEvidence, .possibleEcho)
         XCTAssertEqual(TranscriptSpeakerDisplayPolicy.badge(speakerID: nil, source: .room,
-                                                           attributionStatus: .overlapping)?.label, "说话人 1")
+                                                           attributionStatus: .overlapping)?.label, "多人同时发言")
         XCTAssertEqual(TranscriptSpeakerDisplayPolicy.badge(speakerID: nil, source: .room,
-                                                           attributionStatus: .uncertain)?.label, "说话人 1")
+                                                           attributionStatus: .uncertain)?.label, "待确认")
     }
 
-    func testEstimatedBadgeHonorsAnExplicitUserNameWithoutReviewStep() {
+    func testUncertainBadgeDoesNotClaimAGroupName() {
         let badge = TranscriptSpeakerDisplayPolicy.badge(
             speakerID: "room-2", source: .room,
             customNames: ["room-2": "候选姓名"], attributionStatus: .uncertain
         )
-        XCTAssertEqual(badge?.label, "候选姓名")
+        XCTAssertEqual(badge?.label, "待确认")
         XCTAssertEqual(TranscriptSpeakerLabelPolicy.label(
             speakerID: "room-2", source: .room,
             customNames: ["room-2": "候选姓名"], attributionStatus: .uncertain
-        ), "候选姓名", "Labels must agree across display and export; confidence is separate metadata")
+        ), "待确认")
     }
 
     func testManualAssignmentStillShowsRenamedSpeakerWithStablePalette() {
@@ -415,5 +415,64 @@ final class TranscriptSpeakerDisplayPolicyTests: XCTestCase {
             speakerID: speakerID,
             sourceRawValue: TranscriptAudioSource.room.rawValue
         )
+    }
+}
+
+extension TranscriptSpeakerDisplayPolicyTests {
+    @MainActor
+    func testLongTimelineMatchesWindowIntersectionsAcrossUnsortedBookmarksAndAppend() {
+        let entries: [CanonicalTranscriptEntry] = (0..<5_782).map { index in
+            let id = UUID()
+            let start = Double(index * 2)
+            return CanonicalTranscriptEntry(
+                id: id, transcriptIDs: [id], startTime: start, endTime: start + (index.isMultiple(of: 5) ? 2 : 1),
+                text: "第\(index)句", speakerID: "room-\(index % 6 + 1)", source: .room, isManuallyEdited: false
+            )
+        }
+        let times = (0..<120).map { Double($0 * 96) } + [30, 96, -8]
+        let bookmarks = times.reversed().map { BookmarkRecord(timestamp: $0) }
+        let full = TranscriptDisplayPolicy.turns(from: entries, bookmarks: bookmarks)
+        let prefix = TranscriptDisplayPolicy.turns(from: Array(entries.prefix(2_895)), bookmarks: bookmarks)
+        let incremental = TranscriptDisplayPolicy.appending(
+            Array(entries.dropFirst(2_895)), to: prefix, bookmarks: bookmarks
+        )
+        XCTAssertEqual(incremental, full)
+        XCTAssertEqual(full.count, entries.count)
+        let windows = times.map { BookmarkWindow(bookmarkTime: $0) }
+        let expected = entries.map { entry in
+            windows.contains { $0.intersects(transcriptStart: entry.startTime, transcriptEnd: entry.endTime) }
+        }
+        XCTAssertEqual(full.map(\.isHighlighted), expected)
+    }
+
+    @MainActor
+    func testOverlappingDraftMembershipPreservesBoundariesAndChronology() {
+        let ids = (0..<7).map { _ in UUID() }
+        func entry(_ index: Int, _ start: Double, _ end: Double, ids: [UUID]) -> CanonicalTranscriptEntry {
+            CanonicalTranscriptEntry(
+                id: ids[0], transcriptIDs: ids, startTime: start, endTime: end,
+                text: String(index), speakerID: "room-1", source: .room, isManuallyEdited: false
+            )
+        }
+        let entries = [
+            entry(0, 0, 1, ids: [ids[0]]),
+            entry(2, 1, 3, ids: [ids[2], ids[3]]),
+            entry(1, 1, 2, ids: [ids[1]]),
+            entry(4, 5, 6, ids: [ids[5]]),
+            entry(3, 3, 4, ids: [ids[4]]),
+            entry(5, 6, 7, ids: [ids[6]])
+        ]
+        func draft(_ range: ClosedRange<Int>) -> MeetingTranscriptEditTarget {
+            MeetingTranscriptEditTarget(
+                canonicalEntryID: ids[range.lowerBound], correctionID: nil,
+                transcriptIDs: Array(ids[range]), anchorStartTime: 0, anchorEndTime: 7,
+                source: .room, originalText: ""
+            )
+        }
+        let turns = TranscriptDisplayPolicy.turns(
+            from: entries, bookmarks: [], preservingDraftTargets: [draft(1...2), draft(3...5)]
+        )
+        XCTAssertEqual(turns.map(\.text), ["0", "1", "2", "3 4", "5"])
+        XCTAssertEqual(turns.flatMap(\.transcriptIDs), ids)
     }
 }

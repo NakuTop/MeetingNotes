@@ -10,6 +10,11 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 AudioDeviceSettingsView(viewModel: viewModel)
+                AdaptiveGlassCard { CodexConnectionView() }
+                AdaptiveGlassCard {
+                    CloudTranscriptionSettings(credentials: viewModel.credentialStore)
+                        .disabled(viewModel.areTranscriptionControlsDisabled)
+                }
 
                 AdaptiveGlassCard {
                     VStack(alignment: .leading, spacing: 12) {
@@ -326,20 +331,18 @@ struct SettingsView: View {
                         )
 
                         Text(
-                            "AI 在本机自动识别：录制中分批标注，结束后统一校准。无需录入声纹或填写人数，点说话人标签即可改人、改名。首次使用需下载模型，会后校准需要一些时间；开关从下一场会议生效。"
+                            "录音时分组，会后在本机校准。要跨会议识别姓名，请在声纹库中开启记忆后标注姓名。首次使用需下载模型，开关从下一场会议生效。"
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         if let makeVoiceprintManagementPanel {
                             DisclosureGroup("高级数据管理") {
-                                Button("管理已有本机声纹…") {
+                                Button("声纹库与原声管理…", systemImage: "person.wave.2") {
                                     voiceprintPanel = makeVoiceprintManagementPanel()
                                 }
-                                .buttonStyle(.borderless)
                                 .padding(.top, 6)
                                 .accessibilityIdentifier("settings.speakers.voiceprintData")
                             }
-                            .font(.caption)
                         }
                     }
                 }

@@ -3,6 +3,20 @@ import XCTest
 
 @MainActor
 final class MeetingTimelineDisplayPolicyTests: XCTestCase {
+    func testManualOverrideKeepsItsOwnTurnBetweenAutomaticRowsWithTheSameID() {
+        let statuses: [SpeakerAttributionStatus?] = [.attributed, .manuallyAssigned, .attributed, .attributed]
+        let entries = statuses.enumerated().map { i, status in
+            let id = UUID()
+            return CanonicalTranscriptEntry(id: id, transcriptIDs: [id], startTime: Double(i), endTime: Double(i + 1),
+                text: "发言\(i)", speakerID: "room-2", source: .room, isManuallyEdited: false, attributionStatus: status)
+        }
+        let turns = TranscriptDisplayPolicy.turns(from: entries, bookmarks: [])
+        XCTAssertEqual(turns.map(\.transcriptIDs), [[entries[0].id], [entries[1].id], [entries[2].id, entries[3].id]])
+        XCTAssertEqual(turns.map(\.attributionStatus), [.attributed, .manuallyAssigned, .attributed])
+        let prefix = TranscriptDisplayPolicy.turns(from: Array(entries.prefix(2)), bookmarks: [])
+        XCTAssertEqual(TranscriptDisplayPolicy.appending(Array(entries.dropFirst(2)), to: prefix, bookmarks: []), turns)
+    }
+
     func testEmptyManualCorrectionKeepsEditableRowButEmptyGeneratedTextStaysHidden() {
         let manualID = UUID()
         let generatedID = UUID()

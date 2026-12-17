@@ -12,17 +12,20 @@ struct TranscriptDraft: Equatable, Sendable {
     let endTime: TimeInterval
     let text: String
     let words: [TranscriptWordTiming]
+    let cloudSpeaker: CloudSpeaker?
 
     init(
         startTime: TimeInterval,
         endTime: TimeInterval,
         text: String,
-        words: [TranscriptWordTiming] = []
+        words: [TranscriptWordTiming] = [],
+        cloudSpeaker: CloudSpeaker? = nil
     ) {
         self.startTime = startTime
         self.endTime = endTime
         self.text = text
         self.words = words
+        self.cloudSpeaker = cloudSpeaker
     }
 }
 

@@ -7,12 +7,14 @@ enum MeetingNotionArchiveDisplayState: Equatable, Sendable {
     case failed
     case complete
 
+    // Only legacy records without a canonical sync state need to fault in
+    // the potentially large summary and detailed minutes relationships.
     static func resolve(
         notionSyncStateRawValue: String?,
         contentRevision: Int,
         syncedContentRevision: Int?,
-        summary: MeetingDocumentArchiveState?,
-        detailedMinutes: MeetingDocumentArchiveState?,
+        summary: @autoclosure () -> MeetingDocumentArchiveState?,
+        detailedMinutes: @autoclosure () -> MeetingDocumentArchiveState?,
         legacyMeetingState: RecordingState,
         hasNotionPage: Bool
     ) -> Self {
@@ -37,8 +39,8 @@ enum MeetingNotionArchiveDisplayState: Equatable, Sendable {
         }
 
         return legacyState(
-            summary: summary,
-            detailedMinutes: detailedMinutes,
+            summary: summary(),
+            detailedMinutes: detailedMinutes(),
             legacyMeetingState: legacyMeetingState
         )
     }

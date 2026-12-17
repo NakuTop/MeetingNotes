@@ -16,8 +16,13 @@ struct MeetingAudioPlayerView: View {
     var body: some View {
         AdaptiveGlassCard {
             VStack(alignment: .leading, spacing: 14) {
-                Text("本地录音")
-                    .font(.headline)
+                HStack {
+                    Text("本地录音").font(.headline)
+                    Spacer()
+                    if controller.meetingID == meetingID, controller.excerptEnd != nil {
+                        Button("停止回听") { controller.stopExcerpt() }.controlSize(.small)
+                    }
+                }
 
                 switch visibleState {
                 case .idle, .loading:

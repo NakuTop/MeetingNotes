@@ -77,10 +77,25 @@ struct MeetingAudioSampleChunks: AsyncSequence, Sendable {
 }
 
 protocol MeetingTrackAudioReading: Sendable {
+    func forScan() -> any MeetingTrackAudioReading
     func chunks(
         meetingID: UUID,
         track: AudioTrack
     ) async throws -> MeetingAudioSampleChunks
+
+    func chunks(meetingID: UUID, track: AudioTrack, intersecting windows: [Range<TimeInterval>])
+        async throws -> MeetingAudioSampleChunks
+}
+
+extension MeetingTrackAudioReading {
+    func forScan() -> any MeetingTrackAudioReading { self }
+
+    // Simple stream readers can still deliver the whole timeline. The consumer
+    // always crops and verifies exact sample continuity.
+    func chunks(meetingID: UUID, track: AudioTrack, intersecting windows: [Range<TimeInterval>])
+        async throws -> MeetingAudioSampleChunks {
+        try await chunks(meetingID: meetingID, track: track)
+    }
 }
 
 struct MeetingTrackAudioSegmentFormat: Equatable, Sendable {
@@ -157,12 +172,26 @@ actor MeetingTrackAudioReader: MeetingTrackAudioReading {
         meetingID: UUID,
         track: AudioTrack
     ) async throws -> MeetingAudioSampleChunks {
+        try await chunks(meetingID: meetingID, track: track, intersecting: [])
+    }
+
+    func chunks(meetingID: UUID, track: AudioTrack, intersecting windows: [Range<TimeInterval>])
+        async throws -> MeetingAudioSampleChunks {
         let source = try await sourceLoader.load(
             meetingID: meetingID,
             track: track
         )
+        return stream(source: source, windows: windows)
+    }
+
+    nonisolated func forScan() -> any MeetingTrackAudioReading {
+        MeetingTrackAudioScan(base: self, loader: sourceLoader)
+    }
+
+    fileprivate func stream(source: MeetingAudioSource, windows: [Range<TimeInterval>]) -> MeetingAudioSampleChunks {
         let state = MeetingTrackAudioReadState(
             source: source,
+            windows: windows,
             sourceLoader: sourceLoader,
             maximumChunkSampleCount: maximumChunkSampleCount,
             segmentReaderFactory: segmentReaderFactory,
@@ -177,6 +206,39 @@ actor MeetingTrackAudioReader: MeetingTrackAudioReading {
                 throw CancellationError()
             }
         }
+    }
+}
+
+// One per finite scan. No global audio cache, shared cursors or file handles.
+// Each opened CAF is still checked before and after open by the read state.
+private actor MeetingTrackAudioScan: MeetingTrackAudioReading {
+    let base: MeetingTrackAudioReader
+    let loader: MeetingAudioSourceLoader
+    private var sources: [AudioTrack: MeetingAudioSource] = [:]
+
+    init(base: MeetingTrackAudioReader, loader: MeetingAudioSourceLoader) {
+        self.base = base
+        self.loader = loader
+    }
+
+    func chunks(meetingID: UUID, track: AudioTrack) async throws -> MeetingAudioSampleChunks {
+        try await base.chunks(meetingID: meetingID, track: track)
+    }
+
+    func chunks(meetingID: UUID, track: AudioTrack, intersecting windows: [Range<TimeInterval>])
+        async throws -> MeetingAudioSampleChunks {
+        try Task.checkCancellation()
+        guard !windows.isEmpty else { return try await chunks(meetingID: meetingID, track: track) }
+        let source: MeetingAudioSource
+        if let cached = sources[track], cached.meetingID == meetingID {
+            try await loader.confirmManifest(cached, track: track)
+            source = cached
+        } else {
+            source = try await loader.load(meetingID: meetingID, track: track)
+            sources[track] = source
+        }
+        try Task.checkCancellation()
+        return await base.stream(source: source, windows: windows)
     }
 }
 
@@ -275,6 +337,7 @@ private final class AVMeetingTrackAudioSegmentReader:
 
 private actor MeetingTrackAudioReadState {
     private let source: MeetingAudioSource
+    private let windows: [Range<TimeInterval>]
     private let sourceLoader: MeetingAudioSourceLoader
     private let maximumChunkSampleCount: Int
     private let segmentReaderFactory:
@@ -294,6 +357,7 @@ private actor MeetingTrackAudioReadState {
 
     init(
         source: MeetingAudioSource,
+        windows: [Range<TimeInterval>],
         sourceLoader: MeetingAudioSourceLoader,
         maximumChunkSampleCount: Int,
         segmentReaderFactory:
@@ -301,6 +365,7 @@ private actor MeetingTrackAudioReadState {
         converter: any MeetingTrackPCMStreamingConverting
     ) {
         self.source = source
+        self.windows = windows
         self.sourceLoader = sourceLoader
         self.maximumChunkSampleCount = maximumChunkSampleCount
         self.segmentReaderFactory = segmentReaderFactory
@@ -346,8 +411,16 @@ private actor MeetingTrackAudioReadState {
         while true {
             try Task.checkCancellation()
             if segmentReader == nil {
-                guard segmentIndex < source.segmentURLs.count else {
-                    return false
+                guard segmentIndex < source.resolvedSegments.count else { return false }
+                // Conversion restarts per CAF file. Unrelated segments can be
+                // skipped without changing sample clocks or filling silence.
+                if !windows.isEmpty {
+                    let start = source.segmentStartTimes[segmentIndex]
+                    let end = start + Double(source.segmentFrameCounts[segmentIndex]) / source.sampleRate
+                    if !windows.contains(where: { $0.lowerBound < end && $0.upperBound > start }) {
+                        segmentIndex += 1
+                        continue
+                    }
                 }
                 try await openCurrentSegment()
             }
@@ -421,7 +494,7 @@ private actor MeetingTrackAudioReadState {
         let reader: any MeetingTrackAudioSegmentReading
         do {
             reader = try segmentReaderFactory.open(
-                url: source.segmentURLs[segmentIndex]
+                url: source.resolvedSegments[segmentIndex].url
             )
         } catch {
             throw MeetingTrackAudioReaderError.unableToOpenSegment(

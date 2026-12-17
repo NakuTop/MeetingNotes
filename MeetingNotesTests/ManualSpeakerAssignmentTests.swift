@@ -40,6 +40,37 @@ final class ManualSpeakerAssignmentTests: XCTestCase {
         XCTAssertEqual(rows[2].speakerID, "room-1")
     }
 
+    func testNewSpeakerDoesNotInheritNameAfterRestoringAutomaticAttribution() throws {
+        let (repository, id, rows) = try fixture()
+        let former = try XCTUnwrap(repository.assignSpeaker(meetingID: id, transcriptIDs: [rows[0].id],
+            speakerID: nil, createNew: true, displayName: "小林"))
+        try repository.assignSpeaker(meetingID: id, transcriptIDs: [rows[0].id], speakerID: nil)
+        let fresh = try XCTUnwrap(repository.assignSpeaker(meetingID: id, transcriptIDs: [rows[1].id],
+            speakerID: nil, createNew: true))
+        let names = try repository.speakerDisplayNames(meetingID: id)
+        XCTAssertNotEqual(fresh, former)
+        XCTAssertNil(names[fresh])
+        XCTAssertEqual(names[former], "小林")
+    }
+
+    func testNewSpeakerReservesHiddenAutomaticAndAlternativeIdentities() throws {
+        let (repository, id, rows) = try fixture()
+        rows[0].speakerID = "room-2"
+        rows[0].attributionStatus = .attributed
+        try repository.assignSpeaker(meetingID: id, transcriptIDs: [rows[0].id], speakerID: "room-1")
+        let fresh = try repository.assignSpeaker(meetingID: id, transcriptIDs: [rows[1].id],
+            speakerID: nil, createNew: true)
+        XCTAssertEqual(fresh, "room-3")
+        try repository.assignSpeaker(meetingID: id, transcriptIDs: [rows[0].id], speakerID: nil)
+        XCTAssertEqual(rows[0].speakerID, "room-2")
+
+        rows[2].reviewHint = .init(candidateSpeakerID: "room-1", alternativeSpeakerID: "room-4",
+                                   reason: .insufficientCoverage)
+        let another = try repository.assignSpeaker(meetingID: id, transcriptIDs: [rows[2].id],
+            speakerID: nil, createNew: true)
+        XCTAssertEqual(another, "room-5")
+    }
+
     func testStaleOrCrossMeetingSelectionAndUnknownSpeakerFailClosed() throws {
         let (repository, id, rows) = try fixture()
         for ids in [[], [UUID()], [rows[0].id, UUID()]] {

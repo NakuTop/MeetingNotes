@@ -203,7 +203,7 @@ actor MeetingCoordinator {
             try Task.checkCancellation()
             let speakerDiarizationRequested = await dependencies
                 .speakerDiarizationPreference
-                .isSpeakerDiarizationEnabled()
+                .isSpeakerDiarizationEnabled() || RecordingASR.current == .qwen
             try Task.checkCancellation()
 
             stateMachine = preparingMachine

@@ -291,3 +291,30 @@ private struct RecoveryFixture {
     let fileStore: MeetingFileStore
     let service: MeetingRecoveryService
 }
+
+extension MeetingRecoveryServiceTests {
+    func testStartupOnlyRepairsOrphanedDocumentsAndIgnoresLiveAudioAndNewMeetings() throws {
+        let fixture = try makeFixture(recoveryCutoff: Date(timeIntervalSince1970: 200))
+        let repo = fixture.repository, gate = MeetingOperationGate()
+        func ended(_ start: Double) throws -> UUID {
+            let id = try repo.createMeeting(mode: .offline, startedAt: Date(timeIntervalSince1970: start))
+            try repo.finalizeMeeting(id: id, endedAt: Date(timeIntervalSince1970: start + 12), activeDuration: 12)
+            try repo.updateMeetingState(id: id, state: .summarizing)
+            return id
+        }
+        let broken = try ended(10), busy = try ended(30), recent = try ended(210)
+        let recording = try repo.createMeeting(mode: .offline, startedAt: Date(timeIntervalSince1970: 70))
+        try repo.updateMeetingState(id: recording, state: .recording)
+        XCTAssertTrue(gate.acquire(.summarizeArchive, for: busy))
+        let service: any MeetingRecovering = fixture.service
+        XCTAssertEqual(try service.recoverInterruptedDocuments(using: gate), 1)
+        XCTAssertEqual(try service.recoverInterruptedDocuments(using: gate), 0)
+        XCTAssertEqual(try repo.meeting(id: broken).state, .ready)
+        XCTAssertEqual(try repo.meeting(id: broken).activeDuration, 12)
+        XCTAssertEqual(try repo.meeting(id: busy).state, .summarizing)
+        XCTAssertEqual(try repo.meeting(id: recent).state, .summarizing)
+        XCTAssertEqual(try repo.meeting(id: recording).state, .recording)
+        gate.release(.summarizeArchive, for: busy)
+        XCTAssertEqual(try service.recoverInterruptedDocuments(using: gate), 1)
+    }
+}

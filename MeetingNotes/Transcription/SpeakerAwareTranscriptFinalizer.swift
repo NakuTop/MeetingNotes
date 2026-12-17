@@ -330,12 +330,19 @@ struct SpeakerAwareTranscriptFinalizer: MeetingSpeakerFinalizing {
         guard diarizationRequested else {
             return .unchanged
         }
+        // If the offline model is unavailable, keep the cloud's turn
+        // boundaries, but never assume identity continuity across requests.
+        func fallback(_ code: String) -> SpeakerFinalizationOutcome {
+            guard provisional.contains(where: { $0.cloudSpeaker != nil }) else {
+                return .degraded(replacement: nil, sourceRevision: nil, errorCode: code)
+            }
+            let rows = intervalAssigner.assign(provisional, intervals: [],
+                speakerPrefix: mode == .online ? "speaker" : "room", source: mode == .online ? .mixed : .room)
+            return .degraded(replacement: assembler.assemble(rows),
+                             sourceRevision: Self.coarseSourceRevision, errorCode: code)
+        }
         guard let sourceLoader, let diarizer else {
-            return .degraded(
-                replacement: nil,
-                sourceRevision: nil,
-                errorCode: Self.diarizationUnavailableCode
-            )
+            return fallback(Self.diarizationUnavailableCode)
         }
 
         let masterSource: MeetingAudioSource
@@ -345,11 +352,7 @@ struct SpeakerAwareTranscriptFinalizer: MeetingSpeakerFinalizing {
                 track: .master
             )
         } catch {
-            return .degraded(
-                replacement: nil,
-                sourceRevision: nil,
-                errorCode: Self.diarizationInvalidSourceCode
-            )
+            return fallback(Self.diarizationInvalidSourceCode)
         }
 
         do {
@@ -377,11 +380,7 @@ struct SpeakerAwareTranscriptFinalizer: MeetingSpeakerFinalizing {
             } else { reviewed = attributed }
             return .replacement(reviewed, sourceRevision: Self.coarseSourceRevision)
         } catch {
-            return .degraded(
-                replacement: nil,
-                sourceRevision: nil,
-                errorCode: Self.diarizationErrorCode(for: error)
-            )
+            return fallback(Self.diarizationErrorCode(for: error))
         }
     }
 

@@ -2,12 +2,30 @@ import SwiftUI
 
 struct MeetingSidebarView: View {
     @Bindable var viewModel: MeetingLibraryViewModel
-    @State private var pendingDeletionID: UUID?
+    @Bindable private var projects = MeetingProjects.shared
+    @State private var pendingDeletion: RemovalSelection?
     @State private var renameRequest: RenameRequest?
 
     var body: some View {
+        VStack(spacing: 4) {
+            ProjectPicker(isSidebar: true).padding(.horizontal, 12).padding(.top, 8)
+            .disabled(viewModel.isStarting || viewModel.isImporting)
+            .onChange(of: projects.active) {
+                if let selected = viewModel.selectedMeetingID, let active = projects.active,
+                   projects.project(of: selected) != active { viewModel.returnHome() }
+            }
+            meetingList
+        }
+    }
+
+    private var visibleMeetings: [MeetingRecord] {
+        guard let active = projects.active else { return viewModel.meetings }
+        return viewModel.meetings.filter { projects.project(of: $0.id) == active }
+    }
+
+    private var meetingList: some View {
         List(selection: $viewModel.selectedMeetingID) {
-            ForEach(viewModel.meetings, id: \.id) { meeting in
+            ForEach(visibleMeetings, id: \.id) { meeting in
                 MeetingSidebarRow(meeting: meeting)
                     .tag(meeting.id)
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
@@ -26,13 +44,19 @@ struct MeetingSidebarView: View {
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
-                            pendingDeletionID = meeting.id
+                            pendingDeletion = .init(id: meeting.id)
                         } label: {
                             Label("删除会议", systemImage: "trash")
                         }
                         .disabled(!canDelete(meeting))
                     }
                     .contextMenu {
+                        Menu("移至项目") {
+                            Button("未分组") { projects.assign(meeting.id, to: nil) }
+                            ForEach(projects.projects) { project in
+                                Button(project.name) { projects.assign(meeting.id, to: project.id) }
+                            }
+                        }.disabled(meeting.endedAt == nil)
                         Button("重命名") {
                             renameRequest = RenameRequest(meeting: meeting)
                         }
@@ -48,7 +72,7 @@ struct MeetingSidebarView: View {
                         Divider()
 
                         Button("删除会议", role: .destructive) {
-                            pendingDeletionID = meeting.id
+                            pendingDeletion = .init(id: meeting.id)
                         }
                         .disabled(!canDelete(meeting))
                         .accessibilityIdentifier("meeting.context.delete")
@@ -57,7 +81,7 @@ struct MeetingSidebarView: View {
         }
         .scrollContentBackground(.hidden)
         .background(.clear)
-        .navigationTitle("全部会议")
+        .navigationTitle(projects.current?.name ?? "全部会议")
         .accessibilityIdentifier("meeting.sidebar")
         .sheet(item: $renameRequest) { request in
             MeetingRenameSheet(
@@ -66,38 +90,11 @@ struct MeetingSidebarView: View {
                 viewModel: viewModel
             )
         }
-        .confirmationDialog(
-            "删除这场会议？",
-            isPresented: deletionDialogPresented,
-            titleVisibility: .visible
-        ) {
-            Button("删除会议", role: .destructive) {
-                guard let pendingDeletionID else { return }
-                self.pendingDeletionID = nil
-                Task {
-                    await viewModel.deleteMeeting(id: pendingDeletionID)
-                }
+        .sheet(item: $pendingDeletion) { request in
+            if let meeting = viewModel.listedMeeting(id: request.id) {
+                MeetingRemovalSheet(model: viewModel, meeting: meeting)
             }
-            .accessibilityIdentifier("meeting.delete.confirm")
-
-            Button("取消", role: .cancel) {
-                pendingDeletionID = nil
-            }
-            .accessibilityIdentifier("meeting.delete.cancel")
-        } message: {
-            Text("若会议仍在录音将立即停止；本地录音、转录和总结会被永久删除，已有 Notion 页面不会被删除。")
         }
-    }
-
-    private var deletionDialogPresented: Binding<Bool> {
-        Binding(
-            get: { pendingDeletionID != nil },
-            set: { isPresented in
-                if !isPresented {
-                    pendingDeletionID = nil
-                }
-            }
-        )
     }
 
     private func canDelete(_ meeting: MeetingRecord) -> Bool {

@@ -155,7 +155,31 @@ final class MeetingAudioPlayerController: MeetingPlaybackStopping {
         }
     }
 
+    private(set) var excerptEnd: Double?
+    private var excerptStart: Double = 0
+
+    @discardableResult
+    func playExcerpt(start: Double, end: Double) -> Bool {
+        guard canSeek, start.isFinite, end.isFinite, end > start,
+              start >= 0, start < duration, !isSeeking else { return false }
+        engine.pause()
+        currentTime = max(0, start - 0.25)
+        excerptStart = currentTime
+        excerptEnd = min(duration, end + 0.35)
+        engine.seek(to: currentTime)
+        engine.play()
+        state = .playing
+        return true
+    }
+
+    func stopExcerpt() {
+        guard excerptEnd != nil else { return }
+        excerptEnd = nil
+        if state == .playing { engine.pause(); state = .paused }
+    }
+
     func togglePlayback() {
+        excerptEnd = nil
         switch state {
         case .ready, .paused:
             engine.play()
@@ -174,6 +198,7 @@ final class MeetingAudioPlayerController: MeetingPlaybackStopping {
     }
 
     func beginSeeking(to fraction: Double) {
+        excerptEnd = nil
         guard canSeek else { return }
         if !isSeeking {
             isSeeking = true
@@ -238,6 +263,7 @@ final class MeetingAudioPlayerController: MeetingPlaybackStopping {
 
         let task = prepareTask
         let stoppedMeetingID = meetingID
+        excerptEnd = nil
         generation &+= 1
         task?.cancel()
         prepareTask = nil
@@ -401,10 +427,19 @@ final class MeetingAudioPlayerController: MeetingPlaybackStopping {
 
     private func receivePeriodicTime(_ time: TimeInterval) {
         guard !isSeeking else { return }
+        if let end = excerptEnd {
+            guard time >= excerptStart - 0.1 else { return }
+            if time >= end {
+                stopExcerpt()
+                currentTime = end
+                return
+            }
+        }
         currentTime = Self.clamp(time, lower: 0, upper: duration)
     }
 
     private func receiveEnd() {
+        excerptEnd = nil
         guard !isSeeking else { return }
         currentTime = duration
         state = .ended

@@ -115,6 +115,20 @@ final class PCMConverterTests: XCTestCase {
         XCTAssertEqual(peak, 0.2, accuracy: 0.01)
     }
 
+    func testPlaybackConversionDoesNotOverwritePriorFramesWhenReusingBuffers() throws {
+        let converter = PCMConverter(outputSampleRate:48_000, amplitudePolicy:.preserveAmplitude)
+        var frames: [CapturedAudioFrame] = []
+        for (i,count) in [960,960,480,480,960].enumerated() {
+            let frame = CapturedAudioFrame(timestamp:Double(i), sampleRate:48_000, channelCount:1,
+                samples:[Float](repeating:Float(i+1)*0.125,count:count))
+            frames.append(try converter.convert(frame))
+        }
+        XCTAssertEqual(frames.map { $0.samples.count }, [960,960,480,480,960])
+        for (i,frame) in frames.enumerated() {
+            XCTAssertTrue(frame.samples.allSatisfy { $0 == Float(i+1)*0.125 })
+        }
+    }
+
     func testStreamingChunksDoNotAccumulateResamplingRoundingDrift() throws {
         let converter = PCMConverter()
         let chunkFrameCount: AVAudioFrameCount = 4_096

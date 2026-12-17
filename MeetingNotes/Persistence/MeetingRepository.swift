@@ -151,9 +151,7 @@ final class MeetingRepository {
     }
 
     func transcripts(meetingID: UUID) throws -> [TranscriptRecord] {
-        try meeting(id: meetingID).transcripts.sorted(
-            by: Self.transcriptComesBefore
-        )
+        try TranscriptCorrectionResolver.orderedRows(meeting(id: meetingID).transcripts)
     }
 
     func saveTranscriptCorrection(
@@ -1060,6 +1058,26 @@ final class MeetingRepository {
         }
     }
 
+    // Only a contiguous sequence of successful inserts can extend the live
+    // projection. Never keep an old recording or model context alive here.
+    private struct RecentAppend {
+        let meetingID: UUID
+        let revision: Int
+        let rowID: PersistentIdentifier
+    }
+    private var recentAppends: [RecentAppend] = []
+
+    func appendedRows(meetingID: UUID, after start: Int, through end: Int) -> [TranscriptRecord]? {
+        guard start >= 0, end > start, end - start <= recentAppends.count else { return nil }
+        var rows = [TranscriptRecord]()
+        for item in recentAppends.suffix(end - start) {
+            guard item.meetingID == meetingID, item.revision == start + rows.count + 1,
+                  let row = context.model(for: item.rowID) as? TranscriptRecord, !row.isDeleted else { return nil }
+            rows.append(row)
+        }
+        return rows
+    }
+
     func appendTranscript(
         meetingID: UUID,
         start: TimeInterval,
@@ -1097,6 +1115,8 @@ final class MeetingRepository {
         meeting.updatedAt = .now
         do {
             try saveContext()
+            if recentAppends.count == 64 { recentAppends.removeFirst(32) }
+            recentAppends.append(RecentAppend(meetingID: meetingID, revision: meeting.contentRevision, rowID: transcript.persistentModelID))
         } catch {
             meeting.transcripts.removeAll { $0 === transcript }
             context.delete(transcript)
@@ -1299,10 +1319,24 @@ final class MeetingRepository {
         guard !ids.isEmpty, rows.count == ids.count, rows.allSatisfy(\.isFinal) else {
             throw SpeakerAssignmentError.staleTranscript
         }
-        let selected = createNew
-            ? ManualSpeakerAssignment.nextSpeakerID(records: meeting.transcripts, mode: meeting.mode,
-                reservedIDs: Set(liveSpeakerHistory[meetingID]?.clusterIDs.values.map { $0 } ?? [])
-                    .union(try canonicalTranscripts(meetingID: meetingID).compactMap(\.speakerID))) : speakerID
+        let selected: String?
+        if createNew {
+            // Restoring automatic attribution can leave a saved name without
+            // visible rows. Reusing its ID would silently name a new speaker.
+            var reserved = Set(meeting.speakerNames.map(\.speakerID))
+            if let history = liveSpeakerHistory[meetingID] {
+                reserved.formUnion(history.clusterIDs.values)
+            }
+            reserved.formUnion(try canonicalTranscripts(meetingID: meetingID).compactMap(\.speakerID))
+            for row in meeting.transcripts {
+                if let original = row.automaticSpeakerID { reserved.insert(original) }
+                if let alternative = row.reviewHint?.alternativeSpeakerID { reserved.insert(alternative) }
+            }
+            selected = ManualSpeakerAssignment.nextSpeakerID(records: meeting.transcripts, mode: meeting.mode,
+                                                            reservedIDs: reserved)
+        } else {
+            selected = speakerID
+        }
         if let selected, !createNew,
            !meeting.transcripts.contains(where: {
                $0.speakerID == selected || ($0.reviewHint?.canGroupForReview == true && $0.reviewHint?.candidateSpeakerID == selected)
@@ -1414,6 +1448,61 @@ final class MeetingRepository {
         lastSpeakerBatch.removeValue(forKey: receipt.meetingID)
     }
 
+    /// Confirm the reviewed roster in one save. Each raw group retains its own
+    /// evidence even when several names resolve to the same display identity.
+    func confirmSpeakerNames(
+        meetingID: UUID,
+        expectedRevision: Int,
+        names: [String: String],
+        now: Date = .now
+    ) throws {
+        let meeting = try meeting(id: meetingID)
+        guard meeting.endedAt != nil, !meeting.state.blocksCaptureSettingsChanges,
+              meeting.contentRevision == expectedRevision,
+              !meeting.speakerNames.contains(where: { names[$0.speakerID] != nil })
+        else { throw SpeakerAssignmentError.staleTranscript }
+        guard !names.isEmpty else { return }
+        let finalIDs = Set(meeting.transcripts.lazy.filter(\.isFinal).map(\.id))
+        var bounds: [String: (start: TimeInterval, end: TimeInterval)] = [:]
+        for entry in try canonicalTranscripts(meetingID: meetingID) {
+            guard let id = entry.speakerID, names[id] != nil else { continue }
+            guard !entry.transcriptIDs.isEmpty, entry.transcriptIDs.allSatisfy(finalIDs.contains),
+                  entry.startTime.isFinite, entry.startTime >= 0,
+                  entry.endTime.isFinite, entry.endTime > entry.startTime
+            else { throw SpeakerAssignmentError.staleTranscript }
+            let span = bounds[id] ?? (start: entry.startTime, end: entry.endTime)
+            bounds[id] = (min(span.start, entry.startTime), max(span.end, entry.endTime))
+        }
+        let planned = try names.map { id, rawName in
+            guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let span = bounds[id] else {
+                throw SpeakerNameRepositoryError.speakerNotFound(id)
+            }
+            return (id, try Self.normalizedSpeakerDisplayName(rawName), span)
+        }
+
+        let updated = meeting.updatedAt
+        let snapshot = try beginContentMutation(for: meeting)
+        var inserted: [SpeakerNameRecord] = []
+        for (id, name, span) in planned {
+            let record = SpeakerNameRecord(speakerID: id, displayName: name,
+                evidenceStartTime: span.start, evidenceEndTime: span.end,
+                createdAt: now, updatedAt: now, meeting: meeting)
+            context.insert(record)
+            meeting.speakerNames.append(record)
+            inserted.append(record)
+        }
+        meeting.updatedAt = now
+        do {
+            try saveContext()
+        } catch {
+            meeting.speakerNames.removeAll { names[$0.speakerID] != nil }
+            inserted.forEach(context.delete)
+            meeting.updatedAt = updated
+            snapshot.restore(meeting)
+            throw error
+        }
+    }
+
     func setSpeakerDisplayName(
         meetingID: UUID,
         speakerID: String,
@@ -1423,38 +1512,39 @@ final class MeetingRepository {
         let normalizedName = try Self.normalizedSpeakerDisplayName(displayName)
 
         let meeting = try meeting(id: meetingID)
-        let matchingTranscripts = try canonicalTranscripts(meetingID: meetingID).filter {
-            $0.speakerID == speakerID
+        let entries = try canonicalTranscripts(meetingID: meetingID)
+        let members = MeetingSpeakerIdentities(names: meeting.speakerDisplayNames, entries: entries)
+            .members(of: speakerID)
+        // One edit, one revision, with separate evidence for each original ID.
+        // Clearing the label can then reveal the original clusters again.
+        var bounds: [String: (start: TimeInterval, end: TimeInterval)] = [:]
+        for entry in entries {
+            guard let id = entry.speakerID, members.contains(id) else { continue }
+            let previous = bounds[id] ?? (start: entry.startTime, end: entry.endTime)
+            bounds[id] = (min(previous.start, entry.startTime), max(previous.end, entry.endTime))
         }
-        guard let evidenceStartTime = matchingTranscripts
-            .map(\.startTime)
-            .min(),
-              let evidenceEndTime = matchingTranscripts
-            .map(\.endTime)
-            .max() else {
+        guard let evidence = bounds[speakerID] else {
             throw SpeakerNameRepositoryError.speakerNotFound(speakerID)
         }
-
-        let existingRecord = meeting.speakerNames.first(where: {
-            $0.speakerID == speakerID
-        })
-        if existingRecord?.displayName == normalizedName {
-            return
-        }
+        let existing = meeting.speakerNames.filter { members.contains($0.speakerID) }
+        if !existing.isEmpty, existing.allSatisfy({ $0.displayName == normalizedName }) { return }
 
         let previousMeetingUpdatedAt = meeting.updatedAt
         let contentSnapshot = try beginContentMutation(for: meeting)
-        if let record = existingRecord {
-            let previous = SpeakerNameSnapshot(record)
-            record.displayName = normalizedName
-            record.evidenceStartTime = evidenceStartTime
-            record.evidenceEndTime = evidenceEndTime
-            record.updatedAt = now
+        if !existing.isEmpty {
+            let previous = existing.map(SpeakerNameSnapshot.init)
+            for record in existing {
+                guard let span = bounds[record.speakerID] else { continue }
+                record.displayName = normalizedName
+                record.evidenceStartTime = span.start
+                record.evidenceEndTime = span.end
+                record.updatedAt = now
+            }
             meeting.updatedAt = now
             do {
                 try saveContext()
             } catch {
-                previous.restore(record)
+                for (record, snapshot) in zip(existing, previous) { snapshot.restore(record) }
                 meeting.updatedAt = previousMeetingUpdatedAt
                 contentSnapshot.restore(meeting)
                 throw error
@@ -1463,8 +1553,8 @@ final class MeetingRepository {
             let record = SpeakerNameRecord(
                 speakerID: speakerID,
                 displayName: normalizedName,
-                evidenceStartTime: evidenceStartTime,
-                evidenceEndTime: evidenceEndTime,
+                evidenceStartTime: evidence.start,
+                evidenceEndTime: evidence.end,
                 createdAt: now,
                 updatedAt: now,
                 meeting: meeting
@@ -1500,28 +1590,22 @@ final class MeetingRepository {
         speakerID: String
     ) throws {
         let meeting = try meeting(id: meetingID)
-        let matches = meeting.speakerNames.filter {
-            $0.speakerID == speakerID
-        }
+        let entries = try canonicalTranscripts(meetingID: meetingID)
+        let members = MeetingSpeakerIdentities(names: meeting.speakerDisplayNames, entries: entries)
+            .members(of: speakerID)
+        let matches = meeting.speakerNames.filter { members.contains($0.speakerID) }
         guard !matches.isEmpty else { return }
 
-        let previousMeetingUpdatedAt = meeting.updatedAt
-        let contentSnapshot = try beginContentMutation(for: meeting)
-        let snapshots = matches.map(SpeakerNameSnapshot.init)
-        meeting.speakerNames.removeAll { $0.speakerID == speakerID }
+        _ = try beginContentMutation(for: meeting)
+        meeting.speakerNames.removeAll { members.contains($0.speakerID) }
         matches.forEach(context.delete)
         meeting.updatedAt = .now
         do {
             try saveContext()
         } catch {
-            for (record, snapshot) in zip(matches, snapshots) {
-                context.insert(record)
-                snapshot.restore(record)
-                record.meeting = meeting
-                meeting.speakerNames.append(record)
-            }
-            meeting.updatedAt = previousMeetingUpdatedAt
-            contentSnapshot.restore(meeting)
+            // Reinserting deleted SwiftData objects can leave a pending
+            // deletion behind, making the next successful rename disappear.
+            context.rollback()
             throw error
         }
     }
@@ -3463,7 +3547,22 @@ final class MeetingRepository {
     func deleteMeeting(id: UUID) throws {
         let meeting = try meeting(id: id)
         context.delete(meeting)
-        try saveContext()
+        do { try saveContext() } catch { context.rollback(); throw error }
+    }
+
+    func markAudioRemoved(id: UUID) throws {
+        let meeting = try meeting(id: id)
+        guard !meeting.audioRemoved, meeting.endedAt != nil, !meeting.state.blocksCaptureSettingsChanges else {
+            throw VoiceprintError.staleOperation
+        }
+        let path = meeting.audioManifestPath, updated = meeting.updatedAt
+        meeting.audioManifestPath = ""
+        meeting.updatedAt = .now
+        do { try saveContext() } catch {
+            meeting.audioManifestPath = path
+            meeting.updatedAt = updated
+            throw error
+        }
     }
 
     func count<Model: PersistentModel>(_ model: Model.Type) throws -> Int {
@@ -3507,30 +3606,6 @@ final class MeetingRepository {
         }
         if lhs.createdAt != rhs.createdAt {
             return lhs.createdAt > rhs.createdAt
-        }
-        return lhs.id.uuidString < rhs.id.uuidString
-    }
-
-    private static func transcriptComesBefore(
-        _ lhs: TranscriptRecord,
-        _ rhs: TranscriptRecord
-    ) -> Bool {
-        if lhs.startTime != rhs.startTime {
-            return lhs.startTime < rhs.startTime
-        }
-        switch (lhs.sequenceIndex, rhs.sequenceIndex) {
-        case let (lhsSequence?, rhsSequence?)
-            where lhsSequence != rhsSequence:
-            return lhsSequence < rhsSequence
-        case (_?, nil):
-            return true
-        case (nil, _?):
-            return false
-        default:
-            break
-        }
-        if lhs.endTime != rhs.endTime {
-            return lhs.endTime < rhs.endTime
         }
         return lhs.id.uuidString < rhs.id.uuidString
     }
@@ -3890,5 +3965,76 @@ private struct SpeakerNameSnapshot {
         record.evidenceEndTime = evidenceEndTime
         record.createdAt = createdAt
         record.updatedAt = updatedAt
+    }
+}
+
+extension MeetingRepository {
+    // A persisted phase is not proof of a live task. All writers share this
+    // gate on the main actor. There is no suspension between the check and save.
+    @discardableResult
+    func recoverInterruptedDocumentWork(
+        for meeting: MeetingRecord,
+        gate: MeetingOperationGate
+    ) throws -> Bool {
+        guard !meeting.isDeleted, meeting.endedAt != nil,
+              !gate.isActive(for: meeting.id) else { return false }
+        switch meeting.state {
+        case .ready, .summaryReady, .archived, .summarizing, .archiving: break
+        case .idle, .preparing, .recording, .paused, .finalizing: return false
+        }
+
+        let interruptedGeneration = meeting.state == .summarizing || meeting.state == .archiving
+        let interruptedSync = meeting.notionSyncState == .syncing
+        let summary = meeting.summary
+        let minutes = meeting.detailedMinutes
+        let summaryBusy = summary?.archiveState == .archiving
+        let minutesBusy = minutes?.archiveState == .archiving
+        guard interruptedGeneration || interruptedSync || summaryBusy || minutesBusy else { return false }
+
+        let oldState = meeting.stateRawValue
+        let oldSync = (meeting.notionSyncStateRawValue, meeting.notionSyncErrorCode)
+        let oldSummary = (summary?.archiveStateRawValue, summary?.lastArchiveErrorCode)
+        let oldMinutes = (minutes?.archiveStateRawValue, minutes?.lastArchiveErrorCode)
+        if interruptedSync {
+            meeting.notionSyncState = .failed
+            meeting.notionSyncErrorCode = "notion_sync_interrupted"
+        }
+        if summaryBusy {
+            summary?.archiveState = .failed
+            summary?.lastArchiveErrorCode = "notion_archive_interrupted"
+        }
+        if minutesBusy {
+            minutes?.archiveState = .failed
+            minutes?.lastArchiveErrorCode = "notion_archive_interrupted"
+        }
+        if interruptedGeneration || summaryBusy || minutesBusy {
+            if summary == nil && minutes == nil {
+                meeting.state = .ready
+            } else {
+                meeting.state = allExistingDocumentsAreArchived(meeting) ? .archived : .summaryReady
+            }
+        }
+
+        // Do not change the edit date, revisions, transcript, generation output,
+        // or remote checkpoint. Neither generation nor sync is restarted here.
+        do {
+            try saveContext()
+            return true
+        } catch {
+            meeting.stateRawValue = oldState
+            if interruptedSync {
+                meeting.notionSyncStateRawValue = oldSync.0
+                meeting.notionSyncErrorCode = oldSync.1
+            }
+            if summaryBusy {
+                summary?.archiveStateRawValue = oldSummary.0
+                summary?.lastArchiveErrorCode = oldSummary.1
+            }
+            if minutesBusy {
+                minutes?.archiveStateRawValue = oldMinutes.0
+                minutes?.lastArchiveErrorCode = oldMinutes.1
+            }
+            throw error
+        }
     }
 }

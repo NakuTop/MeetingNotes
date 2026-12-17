@@ -9,12 +9,14 @@ final class SimpleSpeakerWorkflowContractTests: XCTestCase {
         return try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
     }
 
-    func testMeetingOffersSingleAutomaticRetryWithoutReviewOrEnrollmentWorkflow() throws {
+    func testMeetingKeepsSingleAutomaticRetryAndOffersOptionalReviewAndVoiceMemory() throws {
         let view = try source("MeetingNotes/Views/MeetingDetailView.swift")
         XCTAssertTrue(view.contains("startSpeakerDiarizationRetry(speakerCount: .automatic)"))
         XCTAssertEqual(view.components(separatedBy: "meeting.speakerDiarization.retry\"").count - 1, 1)
-        for removed in ["MeetingSpeakerReviewView(", "VoiceprintLibraryView(", "speakerCount: .exact",
-                        "speakerCount: .range", "speakerCountLabel", "onVoiceprint:"] {
+        for entry in ["MeetingSpeakerReviewView(", "VoiceprintLibraryView(", "FamiliarVoiceView(", "onVoice: voice"] {
+            XCTAssertTrue(view.contains(entry), entry)
+        }
+        for removed in ["speakerCount: .exact", "speakerCount: .range", "speakerCountLabel"] {
             XCTAssertFalse(view.contains(removed), removed)
         }
         XCTAssertTrue(view.contains("viewModel.assignSpeaker(to:"))
@@ -27,7 +29,7 @@ final class SimpleSpeakerWorkflowContractTests: XCTestCase {
         XCTAssertTrue(view.contains("onAssignSpeaker?(editTarget, nil, true)"))
         XCTAssertTrue(view.contains("onAssignSpeaker?(editTarget, nil, false)"))
         XCTAssertTrue(view.contains("beginEditing(speakerID: speakerID, badge: speakerBadge)"))
-        XCTAssertFalse(view.contains("onVoiceprint"))
+        XCTAssertTrue(view.contains("onVoice(editTarget)"))
         XCTAssertFalse(view.contains("确认候选"))
         XCTAssertFalse(view.contains("hint.reason.label"))
     }

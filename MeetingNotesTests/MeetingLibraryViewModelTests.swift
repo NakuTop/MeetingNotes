@@ -58,6 +58,28 @@ final class MeetingLibraryViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.selectedMeeting?.id, previouslyPinned.id)
     }
 
+    func testSelectionIndexTracksReloadsWithNewInstancesAndRemovedIDs() {
+        let original = makeMeeting(seconds: 10)
+        let other = makeMeeting(seconds: 20)
+        let repository = LibraryRepositorySpy(meetings: [original, other])
+        let library = makeViewModel(repository: repository)
+        library.load()
+        library.select(original.id)
+        XCTAssertTrue(library.selectedMeeting === original)
+        let replacement = MeetingRecord(id: original.id, title: "重新加载", mode: .offline,
+                                        state: .ready, startedAt: .now, endedAt: .now)
+        repository.storedMeetings = [replacement]
+        library.load()
+        XCTAssertTrue(library.selectedMeeting === replacement)
+        XCTAssertNil(library.listedMeeting(id: other.id))
+        replacement.title = "新标题"
+        XCTAssertEqual(library.selectedMeeting?.title, "新标题")
+        repository.storedMeetings = []
+        library.load()
+        XCTAssertNil(library.selectedMeetingID)
+        XCTAssertNil(library.listedMeeting(id: original.id))
+    }
+
     func testLoadClearsSelectionWhenMeetingNoLongerExists() {
         let meeting = makeMeeting(seconds: 100)
         let repository = LibraryRepositorySpy(meetings: [meeting])
@@ -586,6 +608,18 @@ final class MeetingLibraryViewModelTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: meetingDirectory.path))
         await Task.yield()
         XCTAssertFalse(FileManager.default.fileExists(atPath: meetingDirectory.path))
+    }
+
+    func testCloudChoiceIsScopedToOneStartAndBothDefaultInputsStayLocal() async {
+        let starter = MeetingStarterSpy()
+        let model = makeViewModel(repository: LibraryRepositorySpy(), starter: starter)
+        await model.startMeeting(mode: .offline, asr: .aliyun)
+        XCTAssertEqual(RecordingASR.current, .local)
+        await model.startMeeting(mode: .online)
+        await model.startMeeting(mode: .online, asr: .aliyun)
+        await model.startMeeting(mode: .offline)
+        let modes = await starter.routes
+        XCTAssertEqual(modes, [.aliyun, .local, .aliyun, .local])
     }
 
     func testStartEntriesPassOfflineAndOnlineModesToCoordinator() async {
@@ -1374,6 +1408,7 @@ private actor BlockingFileDeletionSpy: MeetingFileDeleting {
 }
 
 private actor MeetingStarterSpy: MeetingStarting {
+    private(set) var routes: [RecordingASR] = []
     private let error: MeetingCoordinatorError?
     private let meetingID: UUID
     private var startedModes: [MeetingMode] = []
@@ -1391,6 +1426,7 @@ private actor MeetingStarterSpy: MeetingStarting {
         onMeetingCreated: @Sendable @escaping (UUID) async -> Void
     ) async throws -> UUID {
         if let error { throw error }
+        routes.append(RecordingASR.current)
         startedModes.append(mode)
         await onMeetingCreated(meetingID)
         return meetingID
@@ -1535,5 +1571,51 @@ private struct SystemRequirementsStub: SystemRequirementChecking {
     func snapshot(for storageURL: URL) -> SystemRequirementsSnapshot {
         _ = storageURL
         return snapshot
+    }
+}
+
+extension MeetingLibraryViewModelTests {
+    func testAudioOnlyThenDeleteWithAndWithoutVoiceRemoval() async throws {
+        for purge in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let store = VoiceprintTestStore(), files = MeetingFileStore(rootURL: root)
+            let repo = try MeetingRepository.inMemory()
+            let id = try repo.createMeeting(mode: .offline, startedAt: .now)
+            let dir = root.appendingPathComponent(id.uuidString)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try Data([7]).write(to: dir.appendingPathComponent("segment-0001.caf"))
+            try Data([8]).write(to: dir.appendingPathComponent("screen.png"))
+            try repo.appendTranscript(meetingID: id, start: 0, end: 8, text: "保留文字", speakerID: "room-1")
+            try repo.finalizeMeeting(id: id, endedAt: .now, activeDuration: 8)
+            let lib = LocalVoiceprintLibrary(store: store, extractor: OriginalExtractor(), enabled: true,
+                                             retainOriginals: true, originalStore: .init(directory: root))
+            let source = VoiceSampleSource(meetingID: id, track: .master, start: 0, end: 8)
+            let audio: [Float] = Array(repeating: 0.08, count: 128000)
+            try await lib.enroll(name: "甲", samples: audio, consent: true, source: source)
+            let clip = try XCTUnwrap(store.load().first?.originals?.first)
+            let service = VoicePreservation(library: lib, reader: .init(reader: VoiceprintTestReader([])),
+                settings: AppSettingsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!))
+            let vm = MeetingLibraryViewModel(repository: repo, fileDeleter: files, preservation: service,
+                starter: MeetingStarterSpy(), titleUpdater: TitleUpdaterSpy(), operationGate: MeetingOperationGate(),
+                playbackStopper: PlaybackStopperSpy(), systemRequirements: SystemRequirementsStub.supported)
+            vm.load()
+            let meeting = try repo.meeting(id: id)
+            let preview = try await service.inspect(meeting)
+            await vm.deleteMeeting(id: id, mode: .audioOnly, preview: preview)
+            XCTAssertNil(vm.errorMessage)
+            XCTAssertTrue(try repo.meeting(id: id).audioRemoved)
+            XCTAssertEqual(try repo.transcripts(meetingID: id).first?.text, "保留文字")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["screen.png"])
+            let next = try await service.inspect(meeting)
+            await vm.deleteMeeting(id: id, mode: purge ? .purge : .keepVoices, preview: next)
+            XCTAssertNil(vm.errorMessage)
+            XCTAssertTrue(try repo.meetings().isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+            let saved = try await lib.originalAudio(clip.id, source: source)
+            XCTAssertEqual(saved, purge ? nil : audio)
+            let match = try await lib.suggest(samples: audio)
+            XCTAssertEqual(match?.name, purge ? nil : "甲")
+        }
     }
 }

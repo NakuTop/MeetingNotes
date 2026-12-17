@@ -82,7 +82,7 @@ final class SpeakerAttributionAccuracyTests: XCTestCase {
         XCTAssertEqual(
             TranscriptSpeakerLabelPolicy.label(
                 speakerID: result.first?.speakerID, source: .room,
-                attributionStatus: .overlapping), "说话人 1")
+                attributionStatus: .overlapping), "多人同时发言")
     }
 
     func testBadOrMissingWordTimingNeverInventsACharacterBoundary() {

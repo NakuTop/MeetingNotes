@@ -103,6 +103,23 @@ final class MeetingRecoveryService {
         }
     }
 
+    // Document recovery never opens or rewrites an audio manifest.
+    func recoverInterruptedDocuments(using gate: MeetingOperationGate) throws -> Int {
+        var count = 0
+        var firstFailure: Error?
+        for meeting in try repository.meetings() where meeting.startedAt <= recoveryCutoff {
+            do {
+                if try repository.recoverInterruptedDocumentWork(for: meeting, gate: gate) {
+                    count += 1
+                }
+            } catch {
+                if firstFailure == nil { firstFailure = error }
+            }
+        }
+        if let firstFailure { throw firstFailure }
+        return count
+    }
+
     func recoverAllInterruptedMeetings() async throws -> [UUID] {
         let candidates = try await scan()
         var recovered: [UUID] = []

@@ -56,16 +56,17 @@ final class AutomaticSpeakerAttributionTests: XCTestCase {
     }
 
     @MainActor
-    func testNeighboringSpeakerTurnsMergeAcrossConfidenceAndPauseWithoutLosingIDs() {
+    func testConfidenceChangesRemainVisibleWithoutLosingIDs() {
         var a = entry(0, 1, "room-1", .room)
         var b = entry(15, 16, "room-1", .room)
         a.attributionStatus = .attributed; b.attributionStatus = .inferred
         let turns = TranscriptDisplayPolicy.turns(from: [a, b, entry(16, 17, "room-2", .room)], bookmarks: [])
-        XCTAssertEqual(turns.count, 2)
-        XCTAssertEqual(turns[0].transcriptIDs, [a.id, b.id])
-        XCTAssertEqual(turns[0].text, "\(a.text) \(b.text)")
-        XCTAssertEqual(turns[0].attributionStatus, .inferred)
-        XCTAssertEqual(turns[0].endTime, 16)
+        XCTAssertEqual(turns.count, 3)
+        XCTAssertEqual(turns.prefix(2).flatMap(\.transcriptIDs), [a.id, b.id])
+        XCTAssertEqual(turns.prefix(2).map(\.text), [a.text, b.text])
+        XCTAssertEqual(turns[0].attributionStatus, .attributed)
+        XCTAssertEqual(turns[1].attributionStatus, .inferred)
+        XCTAssertEqual(turns[1].endTime, 16)
         XCTAssertEqual(TranscriptDisplayPolicy.turns(from: [a, b], bookmarks: [], uncertainGroupingBoundaries: [10]).count, 2)
         XCTAssertEqual(TranscriptDisplayPolicy.turns(from: [a, b], bookmarks: [],
             preservingDraftTargets: [.init(entry: a)]).count, 2, "Do not extend an active undo/edit target")
