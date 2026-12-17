@@ -3,6 +3,37 @@
     <channel>
         <title>MeetingNotes</title>
         <item>
+            <title>2.0.0</title>
+            <pubDate>Thu, 17 Dec 2026 11:29:09 +0800</pubDate>
+            <sparkle:version>56</sparkle:version>
+            <sparkle:shortVersionString>2.0.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[# 会议记录 2.0（56）
+
+本次正式更新面向 Apple Silicon Mac，要求 macOS 15 或更高版本。沿用本项目免费稳定渠道的本地代码签名和 Sparkle 更新签名，未经 Apple Developer ID 签名或公证。请使用应用内更新，或从 NakuTop/MeetingNotes 的 GitHub Release 下载。
+
+## 长会议与录音
+
+- 打开长会议时，减少转录排序、书签高亮和段落分组的重复计算。编辑器按需加载。
+- 录音中按新增发言刷新时间线。遇到乱序插入、纠错等情况会重新核对。减少双路音频混合、格式转换时的临时内存分配。
+- 切换会议时回收闲置详情，保留未保存的编辑和正在处理的任务。侧栏减少重复读库，项目检索将引用匹配和排序放到后台。
+
+## 说话人与原话
+
+- 支持整场标注、跳过、按人回听和同名显示。启用本地声纹后，先显示初步匹配，只在有必要时继续短窗核对。证据不足的发言留给用户确认。
+- 旧声纹保留。没有可核实录音来源的旧样本可以手动核对，如需跨会议自动匹配，请补充有录音来源的清晰发言。
+- 请先征得相关说话人同意。独立保存的加密声纹和短原声可在删除会议后继续保留，移除时请确认删除范围。
+
+## 从 1.3.6 升级
+
+- 普通录音默认本机转写。阿里云在线转录需单独选择并配置，音频和热词会发送到所选服务，可能产生费用。
+- 支持会议项目、专业词库、会前准备、跨会议问答与原话定位。生成纪要可选本机 Codex 登录的模型或 DeepSeek。网络服务将收到相应的会议内容，使用时请核对设置和授权。
+- 中断的总结任务可以恢复到可重试状态。更新前请先结束录音、保存编辑，并等待正在生成的文档完成。
+]]></description>
+            <enclosure url="https://github.com/NakuTop/MeetingNotes/releases/download/v2.0.0/MeetingNotes-2.0.0-build56.dmg" length="59701298" type="application/octet-stream" sparkle:edSignature="EdOuf4w6rBiBH7rOQzAAGrSZGOLWylNgmwq/XCqpVV2YG/a2G0LzTtwmkTl8Cq6QoR4lsP7S0sG4JKH7RvUiDg=="/>
+        </item>
+        <item>
             <title>1.3.6</title>
             <pubDate>Thu, 15 Oct 2026 09:56:40 +0800</pubDate>
             <sparkle:version>34</sparkle:version>
